@@ -7,6 +7,7 @@
 # At the end it checks the result in another way: every line of those files with "copyright" and a year has to be there. If one is missing, it fails.
 set -u; export LC_ALL=C; out=${1:?file to write}; list=$(mktemp) || exit 1; trap 'rm -f "$list" "$list".*' EXIT; cat > "$list"
 [ -s "$list" ] || { echo "collect-notices.sh: no files in the list" >&2; exit 1; }
+while IFS= read -r f; do [ -r "$f" ] || { echo "collect-notices.sh: cannot read $f" >&2; exit 1; }; done < "$list"
 awk '
   function keep(   t) {  # a comment has ended
     if (tolower(text) ~ /copyright|\(c\) *(19|20)[0-9][0-9]|spdx-license-identifier|permission is hereby|redistribution and use|public domain|general public license|licen[cs]ed under/) {
