@@ -5,7 +5,7 @@
 [![version](https://img.shields.io/github/v/release/LEIQUIze/mesa-ivybridge?include_prereleases&label=version)](https://github.com/LEIQUIze/mesa-ivybridge/releases)
 [![licences](https://img.shields.io/badge/licences-MIT%20(patches)%20%7C%20GPL--3.0--or--later%20(tools)-blue)](LICENSE.md)
 
-**[Download](https://github.com/LEIQUIze/mesa-ivybridge/releases)** · [Install](#install-on-arch-linux) · [Going back](#going-back) · [What works, what fails](docs/CAPABILITIES.md) · [Report a problem](https://github.com/LEIQUIze/mesa-ivybridge/issues/new/choose)
+[Português](README.pt-BR.md) · **[Download](https://github.com/LEIQUIze/mesa-ivybridge/releases)** · [Install](#install-on-arch-linux) · [Going back](#going-back) · [What works, what fails](docs/CAPABILITIES.md) · [Report a problem](https://github.com/LEIQUIze/mesa-ivybridge/issues/new/choose)
 
 A series of 44 patches for [Mesa](https://www.mesa3d.org/) 26.3.2 that brings its OpenGL and Vulkan drivers for **Intel Ivy Bridge** graphics (HD 2500 and
 HD 4000, from 2012) closer to what current programs expect, and a package that installs the result next to your distribution's Mesa.

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # test-package.sh PACKAGE64 PACKAGE32: installs the packages next to the official Mesa, checks what changed, and removes them. RUN IT AS ROOT IN A THROWAWAY CONTAINER.
 # It checks packaging, coexistence and recovery. It does not test the driver: containers have no Ivy Bridge. For that: ivb-driver test, and docs/TESTING.md.
-set -u; r=0; [ "$(id -u)" = 0 ] || { echo "run as root, in a container"; exit 2; }
+set -u; export LC_ALL=C; r=0; [ "$(id -u)" = 0 ] || { echo "run as root, in a container"; exit 2; }
 for t in strings readelf ldd ldconfig pacman find; do command -v $t > /dev/null || { echo "$t is missing: nothing can be checked"; exit 2; }; done
 is() { if [ "$2" = "$3" ]; then echo "right  $1"; else echo "WRONG  $1 (expected '$3', got '$2')"; r=1; fi; }
 D=/usr/lib/mesa-ivybridge; D32=/usr/lib32/mesa-ivybridge; here=$(dirname "$0")
