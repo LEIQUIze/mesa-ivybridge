@@ -26,12 +26,20 @@ revisado por ele.
 
 ## Instalar no Arch Linux
 
-**Os arquivos da versão ainda não passaram por uma inicialização real.** O GitHub os constrói e testa instalar e remover, mas não tem um Ivy Bridge. Leia antes como voltar atrás.
+**Este pacote ainda não passou por uma inicialização real.** Os drivers dentro dele, sim: as bibliotecas que o GitHub construiu são, byte a byte, as que usamos em um HD 4000 desde
+24 de dezembro. O que é novo é o que está em volta: a troca de driver e o teste ao ligar. Leia antes como voltar atrás.
 
-Baixe os dois pacotes (o `lib32-` é para programas de 32 bits, como a Steam) e o `SHA256SUMS` da [versão mais recente](https://github.com/LEIQUIze/mesa-ivybridge/releases):
+Baixe `mesa-ivybridge-…-x86_64.pkg.tar.zst` e o `SHA256SUMS` da [versão mais recente](https://github.com/LEIQUIze/mesa-ivybridge/releases):
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
+sudo pacman -U mesa-ivybridge-*.pkg.tar.zst
+```
+
+**Se você usa programas de 32 bits** (a Steam e a maioria dos jogos no Wine), baixe também `lib32-mesa-ivybridge-…-x86_64.pkg.tar.zst`. Ele precisa do repositório
+[multilib](https://wiki.archlinux.org/title/Official_repositories#multilib), que você já tem se a Steam está instalada. Instale os dois juntos:
+
+```sh
 sudo pacman -U mesa-ivybridge-*.pkg.tar.zst lib32-mesa-ivybridge-*.pkg.tar.zst
 ```
 
@@ -43,10 +51,14 @@ Saia da sessão, entre de novo e rode `ivb-driver status` e `ivb-driver test`.
 |---|---|
 | voltar ao driver oficial | `sudo ivb-driver original` |
 | usar de novo o modificado | `sudo ivb-driver patched` |
-| desinstalar | `sudo pacman -R lib32-mesa-ivybridge mesa-ivybridge` |
+| desinstalar | `sudo pacman -R mesa-ivybridge`, ou `sudo pacman -R lib32-mesa-ivybridge mesa-ivybridge` se instalou os dois |
 
-**Tela preta ao ligar?** No menu de inicialização, aperte `e`, acrescente `ivb.driver=original` ao fim da linha que começa com `linux` e aperte Ctrl+X. Vale só para aquela vez. Depois
-rode `sudo ivb-driver original`.
+**Tela preta ao ligar?** Reinicie e, no menu de inicialização, aperte `e` na opção que você usa. Depois acrescente ` ivb.driver=original`:
+
+- no GRUB, ao fim da linha que começa com `linux`, e aperte Ctrl+X;
+- no systemd-boot, ao fim da única linha mostrada, e aperte Enter.
+
+Vale só para aquela vez. Quando entrar, rode `sudo ivb-driver original`.
 
 Problemas com este driver devem ser relatados **aqui**, não ao Mesa. Licenças: MIT para os patches e GPL-3.0-or-later para as ferramentas ([LICENSE.md](LICENSE.md)). O projeto é feito
 com ajuda de IA, como explica [AUTHORS.md](AUTHORS.md).

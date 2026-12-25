@@ -3,7 +3,7 @@
 
 **This is a pre-release, for Ivy Bridge graphics only** (HD 2500 and HD 4000). The versions of OpenGL and Vulkan are what the driver announces; Khronos has not certified it. [What works, what fails](https://github.com/LEIQUIze/mesa-ivybridge/blob/main/docs/CAPABILITIES.md).
 
-GitHub built these packages and tested installing and removing them. GitHub has no Ivy Bridge, so the driver in **these files** has not drawn anything yet; the same patches have been in use on one computer since 24 December 2026.
+GitHub built these packages and tested installing and removing them, but it has no Ivy Bridge. **These packages have not been through a boot on a real one yet.** The same patches have been in use on one computer since 24 December 2026.
 
 | File | For |
 |---|---|

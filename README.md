@@ -41,14 +41,20 @@ If the Mesa you have does what you need, stay with it.
 
 ## Install on Arch Linux
 
-**The files of the release have not been through a real boot yet.** GitHub builds them and tests installing and removing them, but it has no Ivy Bridge. The same drivers, in
-an earlier package, have been in use since 24 December. Know [how to go back](#going-back) before you start.
+**This package has not been through a real boot yet.** The drivers in it have: the libraries that GitHub built are, byte for byte, those in use on our HD 4000 since 24 December
+([how we know](docs/TESTING.md#the-files-that-github-builds)). What is new is what surrounds them: the switch, and the test at boot. Know [how to go back](#going-back) before you start.
 
-Download `mesa-ivybridge-…-x86_64.pkg.tar.zst`, `lib32-mesa-ivybridge-…-x86_64.pkg.tar.zst` (for 32-bit programs, such as Steam) and `SHA256SUMS` from the
-[latest release](https://github.com/LEIQUIze/mesa-ivybridge/releases), then:
+Download `mesa-ivybridge-…-x86_64.pkg.tar.zst` and `SHA256SUMS` from the [latest release](https://github.com/LEIQUIze/mesa-ivybridge/releases), then:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
+sudo pacman -U mesa-ivybridge-*.pkg.tar.zst
+```
+
+**For 32-bit programs too** (Steam and most games under Wine), download `lib32-mesa-ivybridge-…-x86_64.pkg.tar.zst` as well. It needs the
+[multilib repository](https://wiki.archlinux.org/title/Official_repositories#multilib), which you already have if Steam is installed. Install both together:
+
+```sh
 sudo pacman -U mesa-ivybridge-*.pkg.tar.zst lib32-mesa-ivybridge-*.pkg.tar.zst
 ```
 
@@ -68,10 +74,14 @@ To build the packages yourself, clone this repository and run `makepkg -s` in `p
 | go back to the official driver | `sudo ivb-driver original` |
 | use the patched one again | `sudo ivb-driver patched` |
 | run one program with the official driver | `ivb-driver with-original program` |
-| uninstall | `sudo pacman -R lib32-mesa-ivybridge mesa-ivybridge` |
+| uninstall | `sudo pacman -R mesa-ivybridge`, or `sudo pacman -R lib32-mesa-ivybridge mesa-ivybridge` if you installed both |
 
-**Black screen after booting?** In the boot menu press `e`, add `ivb.driver=original` to the end of the line that starts with `linux`, and press Ctrl+X. It
-is valid for that boot only. Then run `sudo ivb-driver original`.
+**Black screen after booting?** Restart, and in the boot menu press `e` on the entry you use. Then add ` ivb.driver=original`:
+
+- in GRUB, to the end of the line that starts with `linux`, and press Ctrl+X;
+- in systemd-boot, to the end of the only line shown, and press Enter.
+
+It is valid for that boot only. Once you are in, run `sudo ivb-driver original`.
 
 ## Other distributions
 

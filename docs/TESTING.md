@@ -46,3 +46,14 @@ We used about twenty more, for buffer addresses, image reads in every stage, 10-
 CI checks that the series applies to the official source, and builds the whole package in an Arch Linux container when the patches or the recipe change. It then installs both packages next to the official Mesa, switches there and back, checks that every
 library finds what it needs, and removes them (`packaging/arch/test-package.sh`). It has no Ivy Bridge, so **it does
 not test the driver**. Changes to the patches need test results from a real chip.
+
+## The files that GitHub builds
+
+On 25 December 2026 we took the two packages that GitHub had built, unpacked them on the i3-3227U without installing them, and:
+
+- compared them with the package that this computer had built for itself, and used since 24 December: the graphics libraries (EGL, GLX, GBM, Gallium and Vulkan, in 64 and 32 bits,
+  and the copy for Flatpak: 18 files) are identical, byte for byte. The OpenCL shim differs only in its build identifier. The tools and the two test programs differ, because they were rewritten;
+- ran the package's drawing test with its own libraries, in 64 and 32 bits: OpenGL, OpenGL ES, GBM and Vulkan passed.
+
+Not done with these packages: installing them on that computer and booting it. The build repeats exactly only with the same compiler, so a later build may differ.
+To compare one of yours: `bsdtar -xf PACKAGE -C FOLDER`, then `cmp` on the files under `usr/lib/mesa-ivybridge`.
