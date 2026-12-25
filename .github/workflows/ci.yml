@@ -30,6 +30,8 @@ jobs:
           while read -r p; do patch -Np1 -s -i "../patches/$p"; done < ../patches/series
       - name: Every patch is in the list, and the list has nothing else
         run: diff <(ls patches | grep '\.patch$') patches/series
+      - name: The recipe has the current checksums
+        run: packaging/arch/update-checksums.sh && git diff --exit-code || { echo "run packaging/arch/update-checksums.sh and commit the result"; exit 1; }
       - name: Scripts
         run: shellcheck -S warning packaging/arch/{ivb-driver,ivb-gpu,check-libraries.sh,update-checksums.sh,test-package.sh,PKGBUILD}
       - name: The probes compile
