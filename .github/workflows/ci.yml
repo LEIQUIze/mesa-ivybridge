@@ -33,7 +33,7 @@ jobs:
       - name: The recipe has the current checksums
         run: packaging/arch/update-checksums.sh && git diff --exit-code || { echo "run packaging/arch/update-checksums.sh and commit the result"; exit 1; }
       - name: Scripts
-        run: shellcheck -S warning packaging/arch/{ivb-driver,ivb-gpu,check-libraries.sh,update-checksums.sh,test-package.sh,PKGBUILD}
+        run: shellcheck -S warning packaging/arch/{ivb-driver,ivb-gpu,check-libraries.sh,collect-notices.sh,update-checksums.sh,test-package.sh,PKGBUILD}
       - name: The probes compile
         run: |
           sudo apt-get update > /dev/null && sudo apt-get install -y --no-install-recommends libdrm-dev libegl-dev libgl-dev libopengl-dev libvulkan-dev > /dev/null
