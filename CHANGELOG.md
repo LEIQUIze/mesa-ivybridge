@@ -8,4 +8,6 @@ First public release. The patches are the same, byte for byte apart from their h
 patches applied from the list in `patches/series`, a check of the chip and a drawing test before the driver is switched on, and protection against a test that
 freezes the computer.
 
-The scripts have been tested in a copy of a system; the package as a whole has not been through a real boot, so there is no release to download: build it from here.
+The recipe now lists everything it needs: before, it worked only on a computer that already had libXrandr, Mesa and the Vulkan loader for both architectures.
+
+GitHub builds these packages in a clean container and tests installing, switching and removing them. They have not been through a boot on a real Ivy Bridge yet.

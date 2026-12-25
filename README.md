@@ -1,5 +1,12 @@
 # mesa-ivybridge
 
+[![ci](https://github.com/LEIQUIze/mesa-ivybridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LEIQUIze/mesa-ivybridge/actions/workflows/ci.yml)
+[![package](https://github.com/LEIQUIze/mesa-ivybridge/actions/workflows/package.yml/badge.svg?branch=main)](https://github.com/LEIQUIze/mesa-ivybridge/actions/workflows/package.yml)
+[![version](https://img.shields.io/github/v/release/LEIQUIze/mesa-ivybridge?include_prereleases&label=version)](https://github.com/LEIQUIze/mesa-ivybridge/releases)
+[![licences](https://img.shields.io/badge/licences-MIT%20(patches)%20%7C%20GPL--3.0--or--later%20(tools)-blue)](LICENSE.md)
+
+**[Download](https://github.com/LEIQUIze/mesa-ivybridge/releases)** · [Install](#install-on-arch-linux) · [Going back](#going-back) · [What works, what fails](docs/CAPABILITIES.md) · [Report a problem](https://github.com/LEIQUIze/mesa-ivybridge/issues/new/choose)
+
 A series of 44 patches for [Mesa](https://www.mesa3d.org/) 26.3.2 that brings its OpenGL and Vulkan drivers for **Intel Ivy Bridge** graphics (HD 2500 and
 HD 4000, from 2012) closer to what current programs expect, and a package that installs the result next to your distribution's Mesa.
 
@@ -27,22 +34,33 @@ fifteen years. This project changes 50 files on top of that. It is not part of M
 | Bay Trail, Haswell, Broadwell and older chips | the patches touch code they share; **untested, do not use there** |
 | How long the drivers have been in use | one day at the first publication (since 24 December 2026), on one computer |
 
+To see what you have: `lspci -nn | grep -iE 'vga|3d|display'`. Ivy Bridge graphics show one of `[8086:0152]`, `[8086:0156]`, `[8086:015a]`, `[8086:0162]`, `[8086:0166]` or
+`[8086:016a]`, and nothing else should be listed.
+
 If the Mesa you have does what you need, stay with it.
 
 ## Install on Arch Linux
 
-**This packaging has not been through a real boot yet.** The drivers in it are the ones in use since 24 December; the scripts around them were rewritten for this
-release and tested in a copy of a system only.
+**The files of the release have not been through a real boot yet.** GitHub builds them and tests installing and removing them, but it has no Ivy Bridge. The same drivers, in
+an earlier package, have been in use since 24 December. Know [how to go back](#going-back) before you start.
+
+Download `mesa-ivybridge-…-x86_64.pkg.tar.zst`, `lib32-mesa-ivybridge-…-x86_64.pkg.tar.zst` (for 32-bit programs, such as Steam) and `SHA256SUMS` from the
+[latest release](https://github.com/LEIQUIze/mesa-ivybridge/releases), then:
 
 ```sh
-cd packaging/arch
-makepkg -s          # about an hour on a dual-core Ivy Bridge
-sudo pacman -U mesa-ivybridge-*.pkg.tar.zst        # and lib32-mesa-ivybridge for 32-bit programs
+sha256sum -c SHA256SUMS --ignore-missing
+sudo pacman -U mesa-ivybridge-*.pkg.tar.zst lib32-mesa-ivybridge-*.pkg.tar.zst
 ```
 
 The official `mesa` package stays installed and untouched. The patched driver lives in `/usr/lib/mesa-ivybridge` and is placed first in the library
 search path, but only if every graphics chip in the computer is an Ivy Bridge and a drawing test passes. The test is repeated at every boot, before the login
 screen: if it fails, that boot uses the official driver and says so; if it freezes the computer, the next boot uses the official driver until you decide.
+
+**Check that it works:** log out and in again, then run `ivb-driver status` and `ivb-driver test`.
+
+To build the packages yourself, clone this repository and run `makepkg -s` in `packaging/arch` (about an hour on a dual-core Ivy Bridge).
+
+## Going back
 
 | To | Run |
 |---|---|
@@ -50,9 +68,10 @@ screen: if it fails, that boot uses the official driver and says so; if it freez
 | go back to the official driver | `sudo ivb-driver original` |
 | use the patched one again | `sudo ivb-driver patched` |
 | run one program with the official driver | `ivb-driver with-original program` |
+| uninstall | `sudo pacman -R lib32-mesa-ivybridge mesa-ivybridge` |
 
 **Black screen after booting?** In the boot menu press `e`, add `ivb.driver=original` to the end of the line that starts with `linux`, and press Ctrl+X. It
-is valid for that boot only. To uninstall, remove the packages.
+is valid for that boot only. Then run `sudo ivb-driver original`.
 
 ## Other distributions
 
@@ -88,7 +107,7 @@ ninja -C build install)
 - [docs/HARDWARE.md](docs/HARDWARE.md): what the chip lacks, how each gap was worked around, what was tried and failed
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/BUILDING.md](docs/BUILDING.md), [docs/TESTING.md](docs/TESTING.md)
 - [docs/UPSTREAM.md](docs/UPSTREAM.md): why this is not in Mesa, and how a person could take parts of it there
-- [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)
+- [MAINTAINING.md](MAINTAINING.md), [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)
 
 **Please do not report problems with this build to Mesa.** Check first whether they happen with the official Mesa; if not, report them here.
 

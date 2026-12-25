@@ -17,10 +17,11 @@ arch=(x86_64)
 url="https://github.com/LEIQUIze/mesa-ivybridge"
 license=("MIT AND BSD-3-Clause AND SGI-B-2.0 AND GPL-3.0-or-later")
 # clang, libclc and the SPIR-V translator only compile the internal shaders (the mesa_clc tool); the finished driver does not use LLVM
-makedepends=(clang expat glslang libclc libdrm libelf libglvnd libx11 libxcb libxext libxshmfence libxxf86vm llvm meson python-mako python-packaging
-  python-yaml spirv-llvm-translator spirv-tools systemd-libs wayland wayland-protocols xcb-util-keysyms xorgproto zlib zstd
+# mesa and the Vulkan loader are here for driver-check, which is compiled against the system's libgbm and libvulkan
+makedepends=(clang expat glslang libclc libdrm libelf libglvnd libx11 libxcb libxext libxrandr libxshmfence libxxf86vm llvm mesa meson python-mako python-packaging
+  python-yaml spirv-llvm-translator spirv-tools systemd-libs vulkan-icd-loader wayland wayland-protocols xcb-util-keysyms xorgproto zlib zstd
   lib32-expat lib32-gcc-libs lib32-libdrm lib32-libelf lib32-libglvnd lib32-libx11 lib32-libxcb lib32-libxext lib32-libxshmfence
-  lib32-libxxf86vm lib32-systemd lib32-wayland lib32-xcb-util-keysyms lib32-zlib lib32-zstd)
+  lib32-libxxf86vm lib32-mesa lib32-systemd lib32-vulkan-icd-loader lib32-wayland lib32-xcb-util-keysyms lib32-zlib lib32-zstd)
 options=(!lto !debug strip)
 source=("https://archive.mesa3d.org/mesa-$_mesa.tar.xz" older-glibc.h lib32.ini check-libraries.sh driver-check.c versions.c opencl-ivb.c ivb-driver ivb-gpu ivb-driver.service
   mesa-ivybridge.install lib32-mesa-ivybridge.install)
@@ -54,7 +55,8 @@ _common=(-Dbuildtype=release -Db_ndebug=true -Dgallium-drivers=crocus,softpipe -
   --prefix=/usr --sysconfdir=/etc --datadir=/usr/share --wrap-mode=nofallback)
 
 build() {
-  local source_="$srcdir/mesa-$_mesa" f="-O2 -march=ivybridge -mtune=ivybridge -include $srcdir/older-glibc.h"
+  # the prefix map keeps the path of the folder where it was built out of the libraries
+  local source_="$srcdir/mesa-$_mesa" f="-O2 -march=ivybridge -mtune=ivybridge -ffile-prefix-map=$srcdir=. -include $srcdir/older-glibc.h"
   # 1. the two tools that compile the internal shaders; IVB_TOOLS points to finished ones and skips this part
   if [ -z "${IVB_TOOLS:-}" ]; then
     meson setup tools "$source_" --buildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= -Dopengl=false -Dgles1=disabled \

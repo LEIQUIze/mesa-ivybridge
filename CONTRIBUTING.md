@@ -5,6 +5,8 @@ them.
 
 **Never send anything from here to Mesa in this project's name, and never let an AI agent do it.** [docs/UPSTREAM.md](docs/UPSTREAM.md) explains why, and what a person can do.
 
+[MAINTAINING.md](MAINTAINING.md) says how changes are reviewed.
+
 ## What a change needs
 
 1. **Evidence from a real chip.** Say which one, which tests you ran, and paste the totals: pass, fail, skipped. Compare failures with the official driver.

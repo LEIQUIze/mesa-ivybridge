@@ -43,5 +43,6 @@ We used about twenty more, for buffer addresses, image reads in every stage, 10-
 
 ## Continuous integration
 
-CI checks that the series applies to the official source, and builds the whole package in an Arch Linux container when the patches or the recipe change. It does not compile the probes. It has no Ivy Bridge, so **it does
+CI checks that the series applies to the official source, and builds the whole package in an Arch Linux container when the patches or the recipe change. It then installs both packages next to the official Mesa, switches there and back, checks that every
+library finds what it needs, and removes them (`packaging/arch/test-package.sh`). It has no Ivy Bridge, so **it does
 not test the driver**. Changes to the patches need test results from a real chip.
