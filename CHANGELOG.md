@@ -11,4 +11,4 @@ freezes the computer.
 The recipe now lists everything it needs: before, it worked only on a computer that already had libXrandr, Mesa and the Vulkan loader for both architectures.
 
 GitHub builds these packages in a clean container and tests installing, switching and removing them. The graphics libraries it built on 25 December are the same, byte for byte, as those in private use
-since the day before, and the drawing test in the package passes on a real HD 4000, in 64 and 32 bits. The package itself has not been through a boot on a real Ivy Bridge yet.
+since the day before. Installing, drawing, switching and removing also work in a clean Arch Linux system with a real HD 4000, in 64 and 32 bits. No computer has booted with this package yet.

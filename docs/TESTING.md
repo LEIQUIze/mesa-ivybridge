@@ -53,7 +53,9 @@ On 25 December 2026 we took the two packages that GitHub had built, unpacked the
 
 - compared them with the package that this computer had built for itself, and used since 24 December: the graphics libraries (EGL, GLX, GBM, Gallium and Vulkan, in 64 and 32 bits,
   and the copy for Flatpak: 18 files) are identical, byte for byte. The OpenCL shim differs only in its build identifier. The tools and the two test programs differ, because they were rewritten;
-- ran the package's drawing test with its own libraries, in 64 and 32 bits: OpenGL, OpenGL ES, GBM and Vulkan passed.
+- installed them in a new Arch Linux system (the official bootstrap image, in a container that sees the real HD 4000), next to the official Mesa 26.3.3: first the 64-bit package alone, then both.
+  The drawing test passed in 64 and 32 bits (OpenGL, OpenGL ES, GBM and Vulkan), and the patched driver became that system's. Going back, switching again and removing both in use also worked;
+  nothing was left behind, and the official Mesa stayed whole.
 
-Not done with these packages: installing them on that computer and booting it. The build repeats exactly only with the same compiler, so a later build may differ.
+Not done with these packages: booting a computer with them. A container does not boot, so the test before the login screen and the recovery from a black screen were not part of this. The build repeats exactly only with the same compiler, so a later build may differ.
 To compare one of yours: `bsdtar -xf PACKAGE -C FOLDER`, then `cmp` on the files under `usr/lib/mesa-ivybridge`.
