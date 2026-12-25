@@ -49,7 +49,7 @@ not test the driver**. Changes to the patches need test results from a real chip
 
 ## The files that GitHub builds
 
-On 25 December 2026 we took the two packages that GitHub had built, unpacked them on the i3-3227U without installing them, and:
+On 25 December 2026 we took the two packages that GitHub had built, unpacked them on the i3-3227U without installing them on it, and:
 
 - compared them with the package that this computer had built for itself, and used since 24 December: the graphics libraries (EGL, GLX, GBM, Gallium and Vulkan, in 64 and 32 bits,
   and the copy for Flatpak: 18 files) are identical, byte for byte. The OpenCL shim differs only in its build identifier. The tools and the two test programs differ, because they were rewritten;
