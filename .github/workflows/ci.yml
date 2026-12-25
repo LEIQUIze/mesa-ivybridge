@@ -1,0 +1,40 @@
+# Checks every change. It has no secrets and only read access, so pull requests from strangers are safe to run. GitHub has no Ivy Bridge: nothing here
+# tests the driver on a real chip.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The series applies to the official source
+        run: |
+          sum=$(sed -n 's/^mesa=//p' packaging/arch/update-checksums.sh)
+          curl -fsSLO https://archive.mesa3d.org/mesa-26.3.2.tar.xz
+          echo "$sum  mesa-26.3.2.tar.xz" | sha256sum -c
+          tar xf mesa-26.3.2.tar.xz
+          cd mesa-26.3.2
+          while read -r p; do patch -Np1 -s -i "../patches/$p"; done < ../patches/series
+      - name: Every patch is in the list, and the list has nothing else
+        run: diff <(ls patches | grep '\.patch$') patches/series
+      - name: Scripts
+        run: shellcheck -S warning packaging/arch/{ivb-driver,ivb-gpu,check-libraries.sh,update-checksums.sh,PKGBUILD}
+  licences:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0

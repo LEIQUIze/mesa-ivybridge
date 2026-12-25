@@ -1,0 +1,777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:02:35 +0000
+Subject: [PATCH] ivb-0029
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_program.c   |  72 +++++++++++
+ src/gallium/drivers/crocus/crocus_state.c     |   9 ++
+ src/intel/compiler/elk/elk_compiler.h         |   3 +
+ src/intel/compiler/elk/elk_nir.c              | 118 ++++++++++++++++++
+ src/intel/compiler/elk/elk_nir_options.c      |   2 +-
+ src/intel/isl/isl.h                           |   1 +
+ src/intel/isl/isl_surface_state.c             |   3 +-
+ src/intel/vulkan_hasvk/anv_device.c           |  11 ++
+ src/intel/vulkan_hasvk/anv_image.c            |  28 ++++-
+ src/intel/vulkan_hasvk/anv_nir.h              |  11 ++
+ .../anv_nir_apply_pipeline_layout.c           |  72 +++++++++++
+ src/intel/vulkan_hasvk/anv_pipeline.c         |   7 +-
+ src/intel/vulkan_hasvk/anv_private.h          |   5 +
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  14 ++-
+ src/intel/vulkan_hasvk/genX_pipeline.c        |  11 +-
+ src/intel/vulkan_hasvk/genX_query.c           |   1 +
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c      |   7 +-
+ 17 files changed, 361 insertions(+), 14 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index ae46d3c..1e243b0 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -63,6 +63,7 @@ static void
+ crocus_sanitize_tex_key(struct elk_sampler_prog_key_data *key)
+ {
+    key->gather_channel_quirk_mask = 0;
++   key->null_images = 0;
+    for (unsigned s = 0; s < ELK_MAX_SAMPLERS; s++) {
+       key->swizzles[s] = SWIZZLE_NOOP;
+       key->gfx6_gather_wa[s] = 0;
+@@ -188,6 +189,11 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+    struct crocus_screen *screen = (struct crocus_screen *)ice->ctx.screen;
+    uint32_t mask = ish->nir->info.textures_used[0];
+ 
++   if (devinfo->verx10 == 70) {
++      key->null_images = ish->nir->info.images_used[0] &
++                         ~ice->state.shaders[stage].bound_image_views;
++   }
++
+    while (mask) {
+       const int s = u_bit_scan(&mask);
+ 
+@@ -343,6 +349,66 @@ crocus_lower_ms_base_layer(struct nir_shader *nir,
+                        (void *)key_tex);
+ }
+ 
++static bool
++lower_null_image(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
++{
++   const uint32_t null_images = *(const uint32_t *)data;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_image_load:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++      break;
++   default:
++      return false;
++   }
++
++   const bool has_dest = nir_intrinsic_infos[intrin->intrinsic].has_dest;
++   nir_def *zero = NULL;
++
++   if (nir_src_is_const(intrin->src[0]) &&
++       !(null_images & BITFIELD_BIT(nir_src_as_uint(intrin->src[0]))))
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   if (has_dest)
++      zero = nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
++
++   if (nir_src_is_const(intrin->src[0])) {
++      if (has_dest)
++         nir_def_rewrite_uses(&intrin->def, zero);
++      nir_instr_remove(&intrin->instr);
++      return true;
++   }
++
++   nir_def *is_null =
++      nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, null_images),
++                               intrin->src[0].ssa), 1);
++
++   nir_push_if(b, nir_ieq_imm(b, is_null, 0));
++   nir_instr *copy = nir_instr_clone(b->shader, &intrin->instr);
++   nir_builder_instr_insert(b, copy);
++   nir_pop_if(b, NULL);
++
++   if (has_dest) {
++      nir_def *res = nir_if_phi(b, &nir_instr_as_intrinsic(copy)->def, zero);
++      nir_def_rewrite_uses(&intrin->def, res);
++   }
++   nir_instr_remove(&intrin->instr);
++   return true;
++}
++
++static void
++crocus_lower_null_images(struct nir_shader *nir,
++                         const struct elk_sampler_prog_key_data *key_tex)
++{
++   if (key_tex->null_images) {
++      nir_shader_intrinsics_pass(nir, lower_null_image, nir_metadata_none,
++                                 (void *)&key_tex->null_images);
++   }
++}
++
+ static unsigned
+ get_new_program_id(struct crocus_screen *screen)
+ {
+@@ -1346,6 +1412,7 @@ crocus_compile_vs(struct crocus_context *ice,
+ 
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+ 
+    if (devinfo->ver <= 5 &&
+        !(nir->info.inputs_read & BITFIELD64_BIT(VERT_ATTRIB_EDGEFLAG)))
+@@ -1566,6 +1633,7 @@ crocus_compile_tcs(struct crocus_context *ice,
+ 
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+                               false, &key->base.tex);
+@@ -1706,6 +1774,7 @@ crocus_compile_tes(struct crocus_context *ice,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+@@ -1851,6 +1920,7 @@ crocus_compile_gs(struct crocus_context *ice,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+@@ -2026,6 +2096,7 @@ crocus_compile_fs(struct crocus_context *ice,
+    /* lower swizzles before binding table */
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+    int null_rts = 1;
+ 
+    struct crocus_binding_table bt;
+@@ -2725,6 +2796,7 @@ crocus_compile_cs(struct crocus_context *ice,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_lower_ms_base_layer(nir, &key->base.tex);
++   crocus_lower_null_images(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 99d2c80..a74f96f 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -3101,6 +3101,8 @@ crocus_set_shader_images(struct pipe_context *ctx,
+    struct crocus_genx_state *genx = ice->state.genx;
+    struct isl_image_param *image_params = genx->shaders[stage].image_param;
+ 
++   UNUSED const uint32_t old_bound_image_views = shs->bound_image_views;
++
+    shs->bound_image_views &= ~u_bit_consecutive(start_slot, count);
+ 
+    for (unsigned i = 0; i < count; i++) {
+@@ -3176,6 +3178,13 @@ crocus_set_shader_images(struct pipe_context *ctx,
+    /* Broadwell also needs isl_image_params re-uploaded */
+    ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_CONSTANTS_VS << stage;
+    shs->sysvals_need_upload = true;
++
++#if GFX_VERx10 == 70
++   if (shs->bound_image_views != old_bound_image_views) {
++      ice->state.stage_dirty |=
++         ice->state.stage_dirty_for_nos[CROCUS_NOS_TEXTURES];
++   }
++#endif
+ #endif
+ }
+ 
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index 0006b6e..ac20d46 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -192,6 +192,9 @@ struct elk_sampler_prog_key_data {
+    enum elk_gfx6_gather_sampler_wa gfx6_gather_wa[ELK_MAX_SAMPLERS];
+ 
+    uint16_t ms_base_layer[ELK_MAX_SAMPLERS];
++
++   uint32_t null_images;
++   uint32_t padding;
+ };
+ 
+ enum elk_robustness_flags {
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index accf31e..a919224 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -982,6 +982,118 @@ elk_nir_temps_fit_in_scratch(const struct elk_compiler *compiler,
+    return total <= max_bytes_per_channel;
+ }
+ 
++#define MIN_CROSS_BLOCK_OFFSETS 32
++
++static nir_loop *
++enclosing_loop(nir_cf_node *node)
++{
++   for (node = node->parent; node; node = node->parent) {
++      if (node->type == nir_cf_node_loop)
++         return nir_cf_node_as_loop(node);
++   }
++   return NULL;
++}
++
++static nir_alu_instr *
++cross_block_offset(nir_intrinsic_instr *intrin, nir_src **offset_src)
++{
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++      break;
++   default:
++      return NULL;
++   }
++
++   *offset_src = nir_get_io_offset_src(intrin);
++   nir_alu_instr *alu = nir_src_as_alu(**offset_src);
++   if (alu == NULL || alu->op != nir_op_iadd ||
++       alu->def.num_components != 1 || alu->def.bit_size != 32 ||
++       (!nir_src_is_const(alu->src[0].src) &&
++        !nir_src_is_const(alu->src[1].src)))
++      return NULL;
++
++   nir_block *def_block = alu->instr.block;
++   nir_block *use_block = intrin->instr.block;
++   if (def_block == use_block ||
++       enclosing_loop(&def_block->cf_node) !=
++       enclosing_loop(&use_block->cf_node))
++      return NULL;
++
++   return alu;
++}
++
++static bool
++count_cross_block_offset(UNUSED nir_builder *b, nir_intrinsic_instr *intrin,
++                         void *data)
++{
++   unsigned *count = data;
++   nir_src *offset_src;
++
++   if (cross_block_offset(intrin, &offset_src))
++      (*count)++;
++
++   return false;
++}
++
++static bool
++rematerialize_offset(nir_builder *b, nir_intrinsic_instr *intrin,
++                     UNUSED void *data)
++{
++   nir_src *offset_src;
++   nir_alu_instr *alu = cross_block_offset(intrin, &offset_src);
++   if (alu == NULL)
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_instr *copy = nir_instr_clone(b->shader, &alu->instr);
++   nir_builder_instr_insert(b, copy);
++   nir_src_rewrite(offset_src, &nir_instr_as_alu(copy)->def);
++   return true;
++}
++
++static bool
++elk_nir_rematerialize_offsets(nir_shader *nir)
++{
++   unsigned count = 0;
++   nir_shader_intrinsics_pass(nir, count_cross_block_offset,
++                              nir_metadata_all, &count);
++   if (count < MIN_CROSS_BLOCK_OFFSETS)
++      return false;
++
++   return nir_shader_intrinsics_pass(nir, rematerialize_offset,
++                                     nir_metadata_control_flow, NULL);
++}
++
++static bool
++lower_vec4_fquantize2f16(nir_builder *b, nir_alu_instr *alu,
++                         UNUSED void *data)
++{
++   if (alu->op != nir_op_fquantize2f16)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
++
++   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++
++   for (unsigned i = 0; i < alu->def.num_components; i++) {
++      nir_def *x = nir_channel(b, src, i);
++      nir_def *packed =
++         nir_pack_half_2x16(b, nir_vec2(b, x, nir_imm_float(b, 0)));
++      nir_def *normal = nir_channel(b, nir_unpack_half_2x16(b, packed), 0);
++
++      comps[i] = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), ldexpf(1.0, -14)),
++                           nir_iand_imm(b, x, 1u << 31), normal);
++   }
++
++   nir_def_replace(&alu->def, nir_vec(b, comps, alu->def.num_components));
++   return true;
++}
++
+ /* Does some simple lowering and runs the standard suite of optimizations
+  *
+  * This is intended to be called more-or-less directly after you get the
+@@ -1003,6 +1115,9 @@ elk_preprocess_nir(const struct elk_compiler *compiler, nir_shader *nir,
+ 
+    if (is_scalar) {
+       OPT(nir_lower_alu_to_scalar, NULL, NULL);
++   } else {
++      OPT(nir_shader_alu_pass, lower_vec4_fquantize2f16,
++          nir_metadata_control_flow, NULL);
+    }
+ 
+    if (nir->info.stage == MESA_SHADER_GEOMETRY)
+@@ -1642,6 +1757,9 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+    OPT(nir_opt_copy_prop);
+    OPT(nir_opt_dce);
+ 
++   if (is_scalar && OPT(elk_nir_rematerialize_offsets))
++      OPT(nir_opt_dce);
++
+    OPT(nir_lower_locals_to_regs, 32);
+ 
+    if (unlikely(debug_enabled)) {
+diff --git a/src/intel/compiler/elk/elk_nir_options.c b/src/intel/compiler/elk/elk_nir_options.c
+index 42c09d7..2fce0c5 100644
+--- a/src/intel/compiler/elk/elk_nir_options.c
++++ b/src/intel/compiler/elk/elk_nir_options.c
+@@ -20,7 +20,6 @@
+    .lower_usub_borrow = true,                                                 \
+    .lower_flrp64 = true,                                                      \
+    .lower_fisnormal = true,                                                   \
+-   .lower_fquantize2f16 = true,                                               \
+    .lower_isign = true,                                                       \
+    .lower_bitfield_extract = true,                                            \
+    .lower_bitfield_insert = true,                                             \
+@@ -39,6 +38,7 @@
+    .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES)
+ 
+ #define COMMON_SCALAR_OPTIONS                                                 \
++   .lower_fquantize2f16 = true,                                               \
+    .lower_to_scalar = true,                                                   \
+    .lower_pack_half_2x16 = true,                                              \
+    .lower_pack_snorm_2x16 = true,                                             \
+diff --git a/src/intel/isl/isl.h b/src/intel/isl/isl.h
+index a9326c8..c788291 100644
+--- a/src/intel/isl/isl.h
++++ b/src/intel/isl/isl.h
+@@ -2027,6 +2027,7 @@ struct isl_null_fill_state_info {
+    struct isl_extent3d size;
+    uint32_t levels;
+    uint32_t minimum_array_element;
++   bool sampled;
+ };
+ 
+ struct isl_cpb_emit_info {
+diff --git a/src/intel/isl/isl_surface_state.c b/src/intel/isl/isl_surface_state.c
+index 05fc996..469db3a 100644
+--- a/src/intel/isl/isl_surface_state.c
++++ b/src/intel/isl/isl_surface_state.c
+@@ -1216,7 +1216,8 @@ isl_genX(null_fill_state_s)(const struct isl_device *dev, void *state,
+        *
+        * https://gitlab.freedesktop.org/mesa/mesa/-/issues/1872
+        */
+-      .SurfaceFormat = ISL_FORMAT_R32_UINT,
++      .SurfaceFormat = info->sampled ? ISL_FORMAT_R32G32B32A32_UINT :
++                                       ISL_FORMAT_R32_UINT,
+ #if GFX_VER >= 7
+       .SurfaceArray = info->size.depth > 1,
+ #endif
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index e487875..dd0f9bb 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2708,6 +2708,17 @@ VkResult anv_CreateDevice(
+       isl_null_fill_state(&device->isl_dev,
+                           device->null_storage_surface_state.map,
+                           .size = isl_extent3d(1, 1, 1));
++
++      device->null_texture_surface_state =
++         anv_state_pool_alloc(&device->surface_state_pool,
++                              device->isl_dev.ss.size,
++                              device->isl_dev.ss.align);
++      isl_null_fill_state(&device->isl_dev,
++                          device->null_texture_surface_state.map,
++                          .size = isl_extent3d(1, 1, 1),
++                          .sampled = true);
++   } else {
++      device->null_texture_surface_state = device->null_surface_state;
+    }
+ 
+    if (physical_device->has_flat_buffer_access) {
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index bd21f6b..7f75618 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2497,6 +2497,25 @@ anv_CreateImageView(VkDevice _device,
+                                       NULL);
+       }
+ 
++      if (device->info->verx10 == 70 &&
++          (iview->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
++         struct isl_view sampled_view = iview->planes[vplane].isl;
++         sampled_view.usage &= ~ISL_SURF_USAGE_CUBE_BIT;
++
++         iview->planes[vplane].sampled_storage_surface_state.state =
++            alloc_surface_state(device);
++         anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
++                                      &sampled_view,
++                                      ISL_SURF_USAGE_TEXTURE_BIT,
++                                      anv_layout_to_aux_usage(device->info, image,
++                                                              1UL << iaspect_bit,
++                                                              VK_IMAGE_USAGE_STORAGE_BIT,
++                                                              VK_IMAGE_LAYOUT_GENERAL),
++                                      NULL, 0,
++                                      &iview->planes[vplane].sampled_storage_surface_state,
++                                      NULL);
++      }
++
+       /* NOTE: This one needs to go last since it may stomp isl_view.format */
+       if (iview->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+          enum isl_aux_usage general_aux_usage =
+@@ -2568,6 +2587,11 @@ anv_DestroyImageView(VkDevice _device, VkImageView _iview,
+                              iview->planes[plane].general_sampler_surface_state.state);
+       }
+ 
++      if (iview->planes[plane].sampled_storage_surface_state.state.offset) {
++         anv_state_pool_free(&device->surface_state_pool,
++                             iview->planes[plane].sampled_storage_surface_state.state);
++      }
++
+       if (iview->planes[plane].storage_surface_state.state.offset) {
+          anv_state_pool_free(&device->surface_state_pool,
+                              iview->planes[plane].storage_surface_state.state);
+@@ -2614,7 +2638,9 @@ anv_CreateBufferView(VkDevice _device,
+ 
+    view->address = anv_address_add(buffer->address, pCreateInfo->offset);
+ 
+-   if (buffer_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) {
++   if ((buffer_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
++       (device->info->verx10 == 70 &&
++        (buffer_usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT))) {
+       view->surface_state = alloc_surface_state(device);
+ 
+       anv_fill_buffer_surface_state(device, view->surface_state,
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index 61fe6f4..910f4b3 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -31,6 +31,17 @@
+ extern "C" {
+ #endif
+ 
++static inline bool
++anv_stage_samples_storage_images(const struct anv_physical_device *pdevice,
++                                 mesa_shader_stage stage)
++{
++   return pdevice->info.verx10 == 70 &&
++          !pdevice->compiler->scalar_stage[stage];
++}
++
++bool anv_nir_lower_storage_image_loads(nir_shader *shader,
++                                       const struct anv_physical_device *pdevice);
++
+ bool anv_nir_lower_multiview(nir_shader *shader, uint32_t view_mask);
+ 
+ bool anv_nir_lower_ycbcr_textures(nir_shader *shader,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 471f1e5..541d521 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1370,6 +1370,13 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+ {
+    unsigned plane = tex_instr_get_and_remove_plane_src(tex);
+ 
++   if (tex->input_attachment_index) {
++      const int offset_idx =
++         nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
++      if (offset_idx >= 0)
++         nir_tex_instr_remove_src(tex, offset_idx);
++   }
++
+    /* On Ivy Bridge and Bay Trail, we have to swizzle in the shader.  Do this
+     * before we lower the derefs away so we can still find the descriptor.
+     */
+@@ -1514,6 +1521,69 @@ lower_global_to_flat(nir_builder *b, nir_intrinsic_instr *intrin, void *_state)
+    return true;
+ }
+ 
++static bool
++lower_image_to_tex(nir_builder *b, nir_intrinsic_instr *intrin,
++                   UNUSED void *data)
++{
++   if (intrin->intrinsic != nir_intrinsic_image_deref_load &&
++       intrin->intrinsic != nir_intrinsic_image_deref_size)
++      return false;
++
++   const bool is_size = intrin->intrinsic == nir_intrinsic_image_deref_size;
++   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intrin);
++   const bool is_cube = dim == GLSL_SAMPLER_DIM_CUBE;
++   const bool is_buffer = dim == GLSL_SAMPLER_DIM_BUF;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_tex_instr *tex =
++      nir_tex_instr_create(b->shader, 1 + !is_size + !is_buffer);
++   unsigned src = 0;
++
++   tex->op = is_size ? nir_texop_txs : nir_texop_txf;
++   tex->sampler_dim = is_cube ? GLSL_SAMPLER_DIM_2D : dim;
++   tex->is_array = is_cube || nir_intrinsic_image_array(intrin);
++   tex->dest_type = is_size ? nir_type_int32 : nir_intrinsic_dest_type(intrin);
++   tex->src[src++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
++                                         intrin->src[0].ssa);
++   if (!is_size) {
++      tex->coord_components = nir_image_intrinsic_coord_components(intrin);
++      tex->src[src++] =
++         nir_tex_src_for_ssa(nir_tex_src_coord,
++                             nir_trim_vector(b, intrin->src[1].ssa,
++                                             tex->coord_components));
++   }
++   if (!is_buffer) {
++      tex->src[src++] = nir_tex_src_for_ssa(nir_tex_src_lod,
++                                            nir_imm_int(b, 0));
++   }
++
++   nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
++   nir_builder_instr_insert(b, &tex->instr);
++
++   nir_def *res = &tex->def;
++   if (is_size && is_cube && nir_intrinsic_image_array(intrin)) {
++      res = nir_vector_insert_imm(b, res,
++                                  nir_udiv_imm(b, nir_channel(b, res, 2), 6),
++                                  2);
++   }
++
++   nir_def_replace(&intrin->def,
++                   nir_resize_vector(b, res, intrin->def.num_components));
++   return true;
++}
++
++bool
++anv_nir_lower_storage_image_loads(nir_shader *shader,
++                                  const struct anv_physical_device *pdevice)
++{
++   if (!anv_stage_samples_storage_images(pdevice, shader->info.stage))
++      return false;
++
++   return nir_shader_intrinsics_pass(shader, lower_image_to_tex,
++                                     nir_metadata_control_flow, NULL);
++}
++
+ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
+@@ -1739,6 +1809,8 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+          pipe_binding[i].lowered_storage_surface =
+             image_binding_needs_lowered_surface(var);
++         pipe_binding[i].sampled_storage_surface =
++            anv_stage_samples_storage_images(pdevice, shader->info.stage);
+       }
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index cacdac2..7d157fe 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -495,6 +495,7 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+ 
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   NIR_PASS(_, nir, anv_nir_lower_storage_image_loads, pdevice);
+    NIR_PASS(_, nir, elk_nir_lower_storage_image,
+             &(struct elk_nir_lower_storage_image_opts) {
+                .devinfo = compiler->devinfo,
+@@ -1480,7 +1481,8 @@ anv_pipeline_compile_cs(struct anv_compute_pipeline *pipeline,
+    }
+ 
+    if (bin == NULL &&
+-       (info->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
++       (pipeline->base.flags &
++        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR))
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
+    void *mem_ctx = ralloc_context(NULL);
+@@ -1723,7 +1725,8 @@ anv_graphics_pipeline_init(struct anv_graphics_pipeline *pipeline,
+    VkResult result;
+ 
+    result = anv_pipeline_init(&pipeline->base, device,
+-                              ANV_PIPELINE_GRAPHICS, pCreateInfo->flags,
++                              ANV_PIPELINE_GRAPHICS,
++                              vk_graphics_pipeline_create_flags(pCreateInfo),
+                               alloc);
+    if (result != VK_SUCCESS)
+       return result;
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 5b7de53..952a044 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1050,6 +1050,7 @@ struct anv_device {
+ 
+     struct anv_bo *                             null_storage_bo;
+     struct anv_state                            null_storage_surface_state;
++    struct anv_state                            null_texture_surface_state;
+ 
+     struct {
+        simple_mtx_t                             mutex;
+@@ -1914,6 +1915,8 @@ struct anv_pipeline_binding {
+    /** For a storage image, whether it requires a lowered surface */
+    uint8_t lowered_storage_surface;
+ 
++   uint8_t sampled_storage_surface;
++
+    uint8_t ubo_block_surface;
+ };
+ 
+@@ -3510,6 +3513,8 @@ struct anv_image_view {
+       struct anv_surface_state storage_surface_state;
+       struct anv_surface_state lowered_storage_surface_state;
+ 
++      struct anv_surface_state sampled_storage_surface_state;
++
+       struct isl_image_param lowered_storage_image_param;
+    } planes[3];
+ };
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index fe96f34..964f102 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2319,7 +2319,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                if (need_client_mem_relocs)
+                   add_surface_state_relocs(cmd_buffer, sstate);
+             } else {
+-               surface_state = cmd_buffer->device->null_surface_state;
++               surface_state = cmd_buffer->device->null_texture_surface_state;
+             }
+             break;
+          }
+@@ -2327,7 +2327,9 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+             if (desc->image_view) {
+                struct anv_surface_state sstate =
+-                  binding->lowered_storage_surface
++                  binding->sampled_storage_surface
++                  ? desc->image_view->planes[binding->plane].sampled_storage_surface_state
++                  : binding->lowered_storage_surface
+                   ? desc->image_view->planes[binding->plane].lowered_storage_surface_state
+                   : desc->image_view->planes[binding->plane].storage_surface_state;
+                surface_state = sstate.state;
+@@ -2384,7 +2386,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                                     desc->buffer_view->address);
+                }
+             } else {
+-               surface_state = cmd_buffer->device->null_surface_state;
++               surface_state = cmd_buffer->device->null_texture_surface_state;
+             }
+             break;
+ 
+@@ -2437,7 +2439,9 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+ 
+          case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+             if (desc->buffer_view) {
+-               surface_state = binding->lowered_storage_surface
++               surface_state = binding->sampled_storage_surface
++                  ? desc->buffer_view->surface_state
++                  : binding->lowered_storage_surface
+                   ? desc->buffer_view->lowered_storage_surface_state
+                   : desc->buffer_view->storage_surface_state;
+                assert(surface_state.alloc_size);
+@@ -3976,7 +3980,7 @@ load_indirect_parameters(struct anv_cmd_buffer *cmd_buffer,
+                          struct anv_address addr,
+                          bool indexed)
+ {
+-   ASSERTED struct anv_graphics_pipeline *pipeline =
++   UNUSED struct anv_graphics_pipeline *pipeline =
+       cmd_buffer->state.gfx.pipeline;
+ 
+    struct mi_builder b;
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index ac650da..072f86e 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -828,9 +828,12 @@ is_dual_src_blend_factor(VkBlendFactor factor)
+ }
+ 
+ static inline uint32_t *
+-write_disabled_blend(uint32_t *state)
++write_disabled_blend(uint32_t *state, UNUSED bool alpha_to_coverage)
+ {
+    struct GENX(BLEND_STATE_ENTRY) entry = {
++#if GFX_VER < 8
++      .AlphaToCoverageEnable = alpha_to_coverage,
++#endif
+       .WriteDisableAlpha = true,
+       .WriteDisableRed = true,
+       .WriteDisableGreen = true,
+@@ -883,7 +886,8 @@ emit_cb_state(struct anv_graphics_pipeline *pipeline,
+       assert(i < MAX_RTS);
+ 
+       if (cb == NULL || binding->index >= cb->attachment_count) {
+-         state_pos = write_disabled_blend(state_pos);
++         state_pos = write_disabled_blend(state_pos,
++                                          ms && ms->alpha_to_coverage_enable);
+          continue;
+       }
+ 
+@@ -1616,7 +1620,8 @@ emit_3dstate_wm(struct anv_graphics_pipeline *pipeline,
+        */
+       wm.PixelShaderKillsPixel         = state_has_ds_self_dep(state) ||
+                                          fs_prog_data->uses_kill ||
+-                                         fs_prog_data->uses_omask;
++                                         fs_prog_data->uses_omask ||
++                                         (ms && ms->alpha_to_coverage_enable);
+ 
+       pipeline->force_fragment_thread_dispatch =
+          wm.PixelShaderComputedDepthMode != PSCDEPTH_OFF ||
+diff --git a/src/intel/vulkan_hasvk/genX_query.c b/src/intel/vulkan_hasvk/genX_query.c
+index d908a4d..5ea6727 100644
+--- a/src/intel/vulkan_hasvk/genX_query.c
++++ b/src/intel/vulkan_hasvk/genX_query.c
+@@ -1929,6 +1929,7 @@ dispatch_internal_shader(struct anv_cmd_buffer *cmd_buffer,
+                              ANV_PIPE_VF_CACHE_INVALIDATE_BIT |
+                              ANV_PIPE_CS_STALL_BIT,
+                              "after internal dispatch");
++   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ 
+    if (push_set) {
+       if (push_set->set.layout)
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index 10eb59e..a1a0945 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -255,9 +255,14 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+       anv_batch_emit_merge(&cmd_buffer->batch, dwords, pipeline->gfx7.wm);
+    }
+ 
++   const bool pipeline_samples = cmd_buffer->state.gfx.samples == 0;
+    if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
++       (pipeline_samples &&
++        (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_PIPELINE)) ||
+        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
+-      const uint32_t samples = MAX2(1, cmd_buffer->state.gfx.samples);
++      const uint32_t samples = pipeline_samples ?
++         MAX2(1, pipeline->rasterization_samples) :
++         cmd_buffer->state.gfx.samples;
+       const struct vk_sample_locations_state *sl = dyn->ms.sample_locations;
+       genX(emit_multisample)(&cmd_buffer->batch, samples,
+                              sl->per_pixel == samples ? sl : NULL);
+-- 
+2.56.1
+

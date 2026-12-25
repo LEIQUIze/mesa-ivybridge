@@ -1,0 +1,473 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:09:50 +0000
+Subject: [PATCH] ivb-0019
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_device.c  |   7 +
+ src/intel/vulkan_hasvk/anv_private.h |   7 +
+ src/intel/vulkan_hasvk/genX_query.c  | 391 ++++++++++++++++++++++++++-
+ 3 files changed, 404 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index d4d25f3..49a8e3c 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2736,6 +2736,8 @@ VkResult anv_CreateDevice(
+       device->vk.enabled_features.robustBufferAccess ||
+       device->vk.enabled_features.nullDescriptor;
+ 
++   simple_mtx_init(&device->query_copy.mutex, mtx_plain);
++
+    anv_device_init_blorp(device);
+ 
+    anv_device_init_border_colors(device);
+@@ -2806,6 +2808,11 @@ void anv_DestroyDevice(
+ 
+    anv_device_utrace_finish(device);
+ 
++   anv_DestroyPipeline(_device, device->query_copy.pipeline, NULL);
++   anv_DestroyPipelineLayout(_device, device->query_copy.layout, NULL);
++   anv_DestroyDescriptorSetLayout(_device, device->query_copy.set_layout, NULL);
++   simple_mtx_destroy(&device->query_copy.mutex);
++
+    anv_device_finish_blorp(device);
+ 
+    vk_pipeline_cache_destroy(device->internal_cache, NULL);
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index ad74bf9..df97031 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1040,6 +1040,13 @@ struct anv_device {
+ 
+     struct vk_pipeline_cache *                  default_pipeline_cache;
+     struct vk_pipeline_cache *                  internal_cache;
++
++    struct {
++       simple_mtx_t                             mutex;
++       VkDescriptorSetLayout                    set_layout;
++       VkPipelineLayout                         layout;
++       VkPipeline                               pipeline;
++    } query_copy;
+     struct blorp_context                        blorp;
+ 
+     struct anv_state                            border_colors;
+diff --git a/src/intel/vulkan_hasvk/genX_query.c b/src/intel/vulkan_hasvk/genX_query.c
+index 1728b15..b11c513 100644
+--- a/src/intel/vulkan_hasvk/genX_query.c
++++ b/src/intel/vulkan_hasvk/genX_query.c
+@@ -49,6 +49,9 @@
+ #include "perf/intel_perf_regs.h"
+ 
+ #include "vk_util.h"
++#include "vk_pipeline.h"
++#include "anv_nir.h"
++#include "nir/nir_builder.h"
+ 
+ static struct anv_address
+ anv_query_address(struct anv_query_pool *pool, uint32_t query)
+@@ -1516,6 +1519,245 @@ void genX(CmdCopyQueryPoolResults)(
+ }
+ 
+ #else
++
++enum query_copy_flags {
++   QUERY_COPY_64_BIT       = 1 << 0,
++   QUERY_COPY_AVAILABILITY = 1 << 1,
++   QUERY_COPY_PARTIAL      = 1 << 2,
++   QUERY_COPY_SINGLE_VALUE = 1 << 3,
++};
++
++struct query_copy_push {
++   uint32_t query_count;
++   uint32_t src_offset;
++   uint32_t src_stride;
++   uint32_t dst_offset;
++   uint32_t dst_stride;
++   uint32_t result_count;
++   uint32_t flags;
++};
++
++#define QUERY_COPY_LOCAL_SIZE 8
++
++static nir_deref_instr *
++query_copy_buffer(nir_builder *b, struct anv_device *device, unsigned binding)
++{
++   const nir_address_format format =
++      anv_nir_ssbo_addr_format(device->physical, 0);
++   const unsigned comps = nir_address_format_num_components(format);
++   const unsigned bits = nir_address_format_bit_size(format);
++
++   nir_def *index =
++      nir_vulkan_resource_index(b, comps, bits, nir_imm_int(b, 0),
++                                .desc_set = 0,
++                                .binding = binding,
++                                .desc_type = nir_descriptor_type_storage_buffer);
++   nir_def *desc =
++      nir_load_vulkan_descriptor(b, comps, bits, index,
++                                 .desc_type = nir_descriptor_type_storage_buffer);
++
++   return nir_build_deref_cast(b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4);
++}
++
++static nir_deref_instr *
++query_copy_dword(nir_builder *b, nir_deref_instr *buffer, nir_def *offset)
++{
++   return nir_build_deref_ptr_as_array(b, buffer, nir_ushr_imm(b, offset, 2));
++}
++
++static nir_shader *
++build_query_copy_shader(struct anv_device *device)
++{
++   nir_builder builder =
++      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++                                     device->physical->compiler->nir_options[MESA_SHADER_COMPUTE],
++                                     "anv query copy");
++   nir_builder *b = &builder;
++
++   b->shader->info.internal = true;
++   b->shader->info.workgroup_size[0] = QUERY_COPY_LOCAL_SIZE;
++   b->shader->info.workgroup_size[1] = 1;
++   b->shader->info.workgroup_size[2] = 1;
++   b->shader->num_uniforms = sizeof(struct query_copy_push);
++
++#define load_push(field)                                                     \
++   nir_load_push_constant(b, 1, 32,                                          \
++                          nir_imm_int(b, offsetof(struct query_copy_push, field)), \
++                          .base = 0, .range = sizeof(struct query_copy_push))
++
++   nir_def *query = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
++   nir_def *flags = load_push(flags);
++   nir_def *result_count = load_push(result_count);
++
++   nir_deref_instr *src = query_copy_buffer(b, device, 0);
++   nir_deref_instr *dst = query_copy_buffer(b, device, 1);
++
++   nir_push_if(b, nir_ult(b, query, load_push(query_count)));
++   {
++      nir_def *slot =
++         nir_iadd(b, load_push(src_offset),
++                  nir_imul(b, query, load_push(src_stride)));
++      nir_def *out =
++         nir_iadd(b, load_push(dst_offset),
++                  nir_imul(b, query, load_push(dst_stride)));
++
++      nir_def *is_64_bit = nir_test_mask(b, flags, QUERY_COPY_64_BIT);
++      nir_def *single = nir_test_mask(b, flags, QUERY_COPY_SINGLE_VALUE);
++      nir_def *result_shift =
++         nir_bcsel(b, is_64_bit, nir_imm_int(b, 3), nir_imm_int(b, 2));
++
++      nir_def *available =
++         nir_ine_imm(b, nir_load_deref(b, query_copy_dword(b, src, slot)), 0);
++
++      nir_push_if(b, nir_ior(b, available,
++                             nir_test_mask(b, flags, QUERY_COPY_PARTIAL)));
++      {
++         nir_variable *index =
++            nir_local_variable_create(b->impl, glsl_uint_type(), "index");
++         nir_store_var(b, index, nir_imm_int(b, 0), 1);
++
++         nir_push_loop(b);
++         {
++            nir_def *i = nir_load_var(b, index);
++            nir_break_if(b, nir_uge(b, i, result_count));
++
++            nir_def *begin =
++               nir_iadd_imm(b, nir_iadd(b, slot, nir_ishl_imm(b, i, 4)), 8);
++            nir_def *lo0 = nir_load_deref(b, query_copy_dword(b, src, begin));
++            nir_def *hi0 =
++               nir_load_deref(b, query_copy_dword(b, src, nir_iadd_imm(b, begin, 4)));
++
++            nir_def *end = nir_iadd_imm(b, begin, 8);
++            nir_def *end_offset = nir_bcsel(b, single, begin, end);
++            nir_def *lo1 = nir_load_deref(b, query_copy_dword(b, src, end_offset));
++            nir_def *hi1 =
++               nir_load_deref(b, query_copy_dword(b, src, nir_iadd_imm(b, end_offset, 4)));
++
++            nir_def *borrow = nir_b2i32(b, nir_ult(b, lo1, lo0));
++            nir_def *lo = nir_bcsel(b, single, lo0, nir_isub(b, lo1, lo0));
++            nir_def *hi = nir_bcsel(b, single, hi0,
++                                    nir_isub(b, nir_isub(b, hi1, hi0), borrow));
++
++            lo = nir_bcsel(b, available, lo, nir_imm_int(b, 0));
++            hi = nir_bcsel(b, available, hi, nir_imm_int(b, 0));
++
++            nir_def *result = nir_iadd(b, out, nir_ishl(b, i, result_shift));
++            nir_store_deref(b, query_copy_dword(b, dst, result), lo, 1);
++            nir_push_if(b, is_64_bit);
++            {
++               nir_store_deref(b, query_copy_dword(b, dst, nir_iadd_imm(b, result, 4)),
++                               hi, 1);
++            }
++            nir_pop_if(b, NULL);
++
++            nir_store_var(b, index, nir_iadd_imm(b, i, 1), 1);
++         }
++         nir_pop_loop(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_push_if(b, nir_test_mask(b, flags, QUERY_COPY_AVAILABILITY));
++      {
++         nir_def *result =
++            nir_iadd(b, out, nir_ishl(b, result_count, result_shift));
++         nir_store_deref(b, query_copy_dword(b, dst, result),
++                         nir_b2i32(b, available), 1);
++         nir_push_if(b, is_64_bit);
++         {
++            nir_store_deref(b, query_copy_dword(b, dst, nir_iadd_imm(b, result, 4)),
++                            nir_imm_int(b, 0), 1);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++
++#undef load_push
++
++   return b->shader;
++}
++
++static VkResult
++get_query_copy_pipeline(struct anv_device *device)
++{
++   VkDevice _device = anv_device_to_handle(device);
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&device->query_copy.mutex);
++
++   if (device->query_copy.pipeline != VK_NULL_HANDLE)
++      goto unlock;
++
++   if (device->query_copy.set_layout == VK_NULL_HANDLE) {
++      const VkDescriptorSetLayoutBinding bindings[] = {
++         {
++            .binding = 0,
++            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++            .descriptorCount = 1,
++            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++         },
++         {
++            .binding = 1,
++            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++            .descriptorCount = 1,
++            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++         },
++      };
++      const VkDescriptorSetLayoutCreateInfo set_layout_info = {
++         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
++         .bindingCount = ARRAY_SIZE(bindings),
++         .pBindings = bindings,
++      };
++      result = anv_CreateDescriptorSetLayout(_device, &set_layout_info, NULL,
++                                             &device->query_copy.set_layout);
++      if (result != VK_SUCCESS)
++         goto unlock;
++   }
++
++   if (device->query_copy.layout == VK_NULL_HANDLE) {
++      const VkPipelineLayoutCreateInfo layout_info = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++         .setLayoutCount = 1,
++         .pSetLayouts = &device->query_copy.set_layout,
++         .pushConstantRangeCount = 1,
++         .pPushConstantRanges = &(VkPushConstantRange) {
++            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++            .size = sizeof(struct query_copy_push),
++         },
++      };
++      result = anv_CreatePipelineLayout(_device, &layout_info, NULL,
++                                        &device->query_copy.layout);
++      if (result != VK_SUCCESS)
++         goto unlock;
++   }
++
++   nir_shader *nir = build_query_copy_shader(device);
++   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
++      .nir = nir,
++   };
++   const VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++         .pNext = &nir_info,
++         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++         .pName = "main",
++      },
++      .layout = device->query_copy.layout,
++   };
++   result = anv_CreateComputePipelines(_device, VK_NULL_HANDLE, 1,
++                                       &pipeline_info, NULL,
++                                       &device->query_copy.pipeline);
++   ralloc_free(nir);
++
++unlock:
++   simple_mtx_unlock(&device->query_copy.mutex);
++   return result;
++}
++
+ void genX(CmdCopyQueryPoolResults)(
+     VkCommandBuffer                             commandBuffer,
+     VkQueryPool                                 queryPool,
+@@ -1526,6 +1768,153 @@ void genX(CmdCopyQueryPoolResults)(
+     VkDeviceSize                                destStride,
+     VkQueryResultFlags                          flags)
+ {
+-   anv_finishme("Queries not yet supported on Ivy Bridge");
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
++   struct anv_device *device = cmd_buffer->device;
++   struct anv_cmd_compute_state *compute = &cmd_buffer->state.compute;
++
++   if (queryCount == 0)
++      return;
++
++   VkResult result = get_query_copy_pipeline(device);
++   if (result != VK_SUCCESS) {
++      anv_batch_set_error(&cmd_buffer->batch, result);
++      return;
++   }
++
++   const uint32_t result_size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++   const VkDeviceSize dst_base = ROUND_DOWN_TO(destOffset, 4096);
++   struct query_copy_push push = {
++      .query_count = queryCount,
++      .src_offset = firstQuery * pool->stride,
++      .src_stride = pool->stride,
++      .dst_offset = destOffset - dst_base,
++      .dst_stride = destStride,
++      .result_count = 1,
++      .flags =
++         (flags & VK_QUERY_RESULT_64_BIT ? QUERY_COPY_64_BIT : 0) |
++         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? QUERY_COPY_AVAILABILITY : 0) |
++         (flags & VK_QUERY_RESULT_PARTIAL_BIT ? QUERY_COPY_PARTIAL : 0),
++   };
++
++   switch (pool->type) {
++   case VK_QUERY_TYPE_OCCLUSION:
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++      break;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      push.result_count = util_bitcount(pool->pipeline_statistics);
++      break;
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
++      push.result_count = 2;
++      break;
++   case VK_QUERY_TYPE_TIMESTAMP:
++      push.flags |= QUERY_COPY_SINGLE_VALUE;
++      break;
++   default:
++      UNREACHABLE("unhandled query type");
++   }
++
++   const uint32_t value_count =
++      push.result_count +
++      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 1 : 0);
++
++   struct anv_buffer src_buffer = {
++      .vk = {
++         .base = { .type = VK_OBJECT_TYPE_BUFFER },
++         .size = (VkDeviceSize)pool->slots * pool->stride,
++         .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
++      },
++      .address = { .bo = pool->bo },
++   };
++
++   struct anv_compute_pipeline *saved_pipeline = compute->pipeline;
++   struct anv_descriptor_set *saved_set = compute->base.descriptors[0];
++   struct anv_push_descriptor_set *saved_push_set =
++      compute->base.push_descriptors[0];
++   uint8_t saved_push_data[sizeof(push)];
++   memcpy(saved_push_data, compute->base.push_constants.client_data,
++          sizeof(push));
++
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
++                             ANV_PIPE_DATA_CACHE_FLUSH_BIT |
++                             ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT |
++                             ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT |
++                             ANV_PIPE_CS_STALL_BIT,
++                             "before CopyQueryPoolResults");
++
++   anv_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++                       device->query_copy.pipeline);
++
++   compute->base.push_descriptors[0] = NULL;
++
++   const VkDescriptorBufferInfo buffer_infos[] = {
++      {
++         .buffer = anv_buffer_to_handle(&src_buffer),
++         .range = VK_WHOLE_SIZE,
++      },
++      {
++         .buffer = destBuffer,
++         .offset = dst_base,
++         .range = push.dst_offset + (queryCount - 1) * destStride +
++                  value_count * result_size,
++      },
++   };
++   VkWriteDescriptorSet writes[ARRAY_SIZE(buffer_infos)];
++   for (unsigned i = 0; i < ARRAY_SIZE(writes); i++) {
++      writes[i] = (VkWriteDescriptorSet) {
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++         .dstBinding = i,
++         .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++         .pBufferInfo = &buffer_infos[i],
++      };
++   }
++   anv_CmdPushDescriptorSet2KHR(commandBuffer,
++      &(VkPushDescriptorSetInfoKHR) {
++         .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++         .layout = device->query_copy.layout,
++         .descriptorWriteCount = ARRAY_SIZE(writes),
++         .pDescriptorWrites = writes,
++      });
++   anv_CmdPushConstants2KHR(commandBuffer,
++      &(VkPushConstantsInfoKHR) {
++         .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
++         .layout = device->query_copy.layout,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++         .size = sizeof(push),
++         .pValues = &push,
++      });
++
++   genX(CmdDispatchBase)(commandBuffer, 0, 0, 0,
++                         DIV_ROUND_UP(queryCount, QUERY_COPY_LOCAL_SIZE), 1, 1);
++
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             ANV_PIPE_DATA_CACHE_FLUSH_BIT |
++                             ANV_PIPE_CS_STALL_BIT,
++                             "after CopyQueryPoolResults");
++
++   struct anv_push_descriptor_set *push_set = compute->base.push_descriptors[0];
++   if (push_set) {
++      if (push_set->set.layout)
++         anv_descriptor_set_layout_unref(device, push_set->set.layout);
++      vk_free(&cmd_buffer->vk.pool->alloc, push_set);
++   }
++
++   compute->base.push_descriptors[0] = saved_push_set;
++   compute->base.descriptors[0] = saved_set;
++   memcpy(compute->base.push_constants.client_data, saved_push_data,
++          sizeof(push));
++
++   if (saved_pipeline) {
++      anv_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++                          anv_pipeline_to_handle(&saved_pipeline->base));
++   } else {
++      compute->pipeline = NULL;
++   }
++
++   cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
++   cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
+ }
+ #endif
+-- 
+2.56.1
+

@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:04:08 +0000
+Subject: [PATCH] ivb-0006
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_context.h |  3 ++
+ src/gallium/drivers/crocus/crocus_program.c |  6 ++++
+ src/gallium/drivers/crocus/crocus_query.c   | 36 ++++++++++++++++++---
+ src/gallium/drivers/crocus/crocus_state.c   |  8 ++---
+ 4 files changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index 76277df..0312b55 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -517,6 +517,7 @@ struct crocus_context {
+       struct crocus_uncompiled_shader *uncompiled[MESA_SHADER_STAGES];
+       struct crocus_compiled_shader *prog[MESA_SHADER_STAGES];
+       struct intel_vue_map *last_vue_map;
++      uint32_t last_cull_distance_mask;
+ 
+       struct crocus_bo *cache_bo;
+       uint32_t cache_next_offset;
+@@ -656,6 +657,8 @@ struct crocus_context {
+        * render context that needs to be uploaded to the compute context.
+        */
+       struct crocus_bo *compute_predicate;
++      uint32_t compute_predicate_offset;
++      bool compute_predicate_inverted;
+ 
+       /** Is a PIPE_QUERY_PRIMITIVES_GENERATED query active? */
+       bool prims_generated_query_active;
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 8936a30..404788b 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -1988,6 +1988,12 @@ update_last_vue_map(struct crocus_context *ice,
+       ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_UNCOMPILED_FS;
+    }
+ 
++   if (ice->shaders.last_cull_distance_mask != vue_prog_data->cull_distance_mask) {
++      ice->shaders.last_cull_distance_mask = vue_prog_data->cull_distance_mask;
++      if (devinfo->ver >= 6)
++         ice->state.dirty |= CROCUS_DIRTY_CLIP;
++   }
++
+    ice->shaders.last_vue_map = &vue_prog_data->vue_map;
+ }
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_query.c b/src/gallium/drivers/crocus/crocus_query.c
+index 2353070..edb6251 100644
+--- a/src/gallium/drivers/crocus/crocus_query.c
++++ b/src/gallium/drivers/crocus/crocus_query.c
+@@ -926,6 +926,14 @@ set_predicate_for_result(struct crocus_context *ice,
+                                         predicate_result)), result);
+ #endif
+    ice->state.compute_predicate = bo;
++#if GFX_VERx10 >= 75
++   ice->state.compute_predicate_offset = q->query_state_ref.offset +
++      offsetof(struct crocus_query_snapshots, predicate_result);
++#else
++   ice->state.compute_predicate_offset = q->query_state_ref.offset +
++      offsetof(struct crocus_query_snapshots, start);
++   ice->state.compute_predicate_inverted = inverted;
++#endif
+ }
+ #endif
+ 
+@@ -959,6 +967,15 @@ crocus_render_condition(struct pipe_context *ctx,
+          perf_debug(&ice->dbg, "Conditional rendering demoted from "
+                     "\"no wait\" to \"wait\".");
+       }
++#if GFX_VERx10 == 70
++      if (q->type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
++          q->type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE) {
++         union pipe_query_result result;
++         crocus_get_query_result(ctx, query, true, &result);
++         set_predicate_enable(ice, (q->result != 0) ^ condition);
++         return;
++      }
++#endif
+ #if GFX_VER >= 7
+       set_predicate_for_result(ice, q, condition);
+ #else
+@@ -990,13 +1007,22 @@ crocus_emit_compute_predicate(struct crocus_batch *batch)
+ {
+    struct crocus_context *ice = batch->ice;
+    struct crocus_screen *screen = batch->screen;
+-   screen->vtbl.load_register_mem32(batch, MI_PREDICATE_SRC0,
+-                                    ice->state.compute_predicate, 0);
+-   screen->vtbl.load_register_imm32(batch, MI_PREDICATE_SRC1, 0);
+-   unsigned mi_predicate = MI_PREDICATE | MI_PREDICATE_LOADOP_LOADINV |
+-      MI_PREDICATE_COMBINEOP_SET |
++   struct crocus_bo *bo = ice->state.compute_predicate;
++   const uint32_t offset = ice->state.compute_predicate_offset;
++   unsigned mi_predicate = MI_PREDICATE | MI_PREDICATE_COMBINEOP_SET |
+       MI_PREDICATE_COMPAREOP_SRCS_EQUAL;
+ 
++#if GFX_VERx10 >= 75
++   screen->vtbl.load_register_mem32(batch, MI_PREDICATE_SRC0, bo, offset);
++   screen->vtbl.load_register_imm32(batch, MI_PREDICATE_SRC1, 0);
++   mi_predicate |= MI_PREDICATE_LOADOP_LOADINV;
++#else
++   screen->vtbl.load_register_mem64(batch, MI_PREDICATE_SRC0, bo, offset);
++   screen->vtbl.load_register_mem64(batch, MI_PREDICATE_SRC1, bo, offset + 8);
++   mi_predicate |= ice->state.compute_predicate_inverted ?
++      MI_PREDICATE_LOADOP_LOAD : MI_PREDICATE_LOADOP_LOADINV;
++#endif
++
+    crocus_batch_emit(batch, &mi_predicate, sizeof(uint32_t));
+ }
+ #endif
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 4423dab..8620146 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -592,7 +592,6 @@ crocus_load_register_mem64(struct crocus_batch *batch, uint32_t reg,
+    crocus_load_register_mem32(batch, reg + 4, bo, offset + 4);
+ }
+ 
+-#if GFX_VERx10 >= 75
+ static void
+ crocus_store_data_imm32(struct crocus_batch *batch,
+                         struct crocus_bo *bo, uint32_t offset,
+@@ -623,7 +622,6 @@ crocus_store_data_imm64(struct crocus_batch *batch,
+ #endif
+    }
+ }
+-#endif
+ 
+ static void
+ crocus_copy_mem_mem(struct crocus_batch *batch,
+@@ -6745,7 +6743,7 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
+          cl.ViewportXYClipTestEnable = !points_or_lines;
+ 
+          cl.UserClipDistanceCullTestEnableBitmask =
+-            elk_vue_prog_data(ice->shaders.prog[MESA_SHADER_VERTEX]->prog_data)->cull_distance_mask;
++            ice->shaders.last_cull_distance_mask;
+ 
+          cl.NonPerspectiveBarycentricEnable = fs_prog_data->uses_nonperspective_interp_modes;
+ 
+@@ -9211,12 +9209,12 @@ genX(crocus_init_screen_state)(struct crocus_screen *screen)
+ #if GFX_VERx10 >= 75
+    screen->vtbl.load_register_reg32 = crocus_load_register_reg32;
+    screen->vtbl.load_register_reg64 = crocus_load_register_reg64;
++#endif
++#if GFX_VER >= 7
+    screen->vtbl.load_register_imm32 = crocus_load_register_imm32;
+    screen->vtbl.load_register_imm64 = crocus_load_register_imm64;
+    screen->vtbl.store_data_imm32 = crocus_store_data_imm32;
+    screen->vtbl.store_data_imm64 = crocus_store_data_imm64;
+-#endif
+-#if GFX_VER >= 7
+    screen->vtbl.load_register_mem32 = crocus_load_register_mem32;
+    screen->vtbl.load_register_mem64 = crocus_load_register_mem64;
+    screen->vtbl.copy_mem_mem = crocus_copy_mem_mem;
+-- 
+2.56.1
+

@@ -1,0 +1,33 @@
+name: Something does not work
+description: A program draws wrongly, crashes, or the driver does not install
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not attach core dumps or whole logs: they may hold private data. For a security problem, use the "Report a vulnerability" button in the Security tab.
+  - type: input
+    id: chip
+    attributes:
+      label: Processor and graphics
+      description: The "model name" line of /proc/cpuinfo, and HD 2500 or HD 4000
+    validations:
+      required: true
+  - type: dropdown
+    id: official
+    attributes:
+      label: Does it also happen with the official driver?
+      description: "ivb-driver with-original program"
+      options: ["No, only with this driver", "Yes, with both", "The official driver cannot run this program", "I could not try"]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran, what you expected, and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of ivb-driver status and ivb-driver test
+      render: text

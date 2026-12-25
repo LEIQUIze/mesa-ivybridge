@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:58:08 +0000
+Subject: [PATCH] ivb-0040
+
+Generated-by: LLM
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 06ff6d6..e6e7141 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -603,6 +603,8 @@ vec4_visitor::nir_emit_intrinsic(nir_intrinsic_instr *instr)
+ 
+          src_reg indirect = get_nir_src(instr->src[0], ELK_REGISTER_TYPE_UD, 1);
+ 
++         src.swizzle = elk_swizzle_for_size(instr->num_components);
++
+          /* MOV_INDIRECT is going to stomp the whole thing anyway */
+          dest.writemask = WRITEMASK_XYZW;
+ 
+-- 
+2.56.1
+

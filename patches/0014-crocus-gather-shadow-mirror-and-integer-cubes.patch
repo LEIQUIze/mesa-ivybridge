@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:27:00 +0000
+Subject: [PATCH] ivb-0014
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_program.c | 62 +++++++++++++++++++-
+ src/gallium/drivers/crocus/crocus_screen.h  |  2 +
+ src/gallium/drivers/crocus/crocus_state.c   | 65 ++++++++++++++++++++-
+ src/intel/compiler/elk/elk_compiler.h       |  3 +
+ 4 files changed, 128 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 9281f26..e60a838 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -102,6 +102,20 @@ gfx6_gather_workaround(enum pipe_format pformat)
+    }
+ }
+ 
++static uint8_t
++gfx7_cube_gather_workaround(enum pipe_format pformat)
++{
++   const struct util_format_description *desc = util_format_description(pformat);
++   uint8_t wa = util_format_is_pure_sint(pformat) ? ELK_WA_SIGN : 0;
++
++   switch (desc->channel[0].size) {
++   case 8: return wa | ELK_WA_8BIT;
++   case 10: return wa | ELK_WA_8BIT | ELK_WA_16BIT;
++   case 16: return wa | ELK_WA_16BIT;
++   default: return 0;
++   }
++}
++
+ static const unsigned crocus_gfx6_swizzle_for_offset[4] = {
+    ELK_SWIZZLE4(0, 1, 2, 3),
+    ELK_SWIZZLE4(1, 2, 3, 3),
+@@ -212,6 +226,26 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+       if (devinfo->ver == 6 && uses_texture_gather) {
+          key->gfx6_gather_wa[s] = gfx6_gather_workaround(texture->base.format);
+       }
++      if (devinfo->verx10 == 70 && uses_texture_gather) {
++         const enum pipe_format format = texture->base.format;
++         const bool is_cube = texture->base.target == PIPE_TEXTURE_CUBE ||
++                              texture->base.target == PIPE_TEXTURE_CUBE_ARRAY;
++
++         if (is_cube && util_format_is_pure_integer(format)) {
++            key->gfx6_gather_wa[s] = gfx7_cube_gather_workaround(format);
++            if (!util_format_has_alpha(format)) {
++               for (int i = 0; i < 4; i++) {
++                  if (GET_SWZ(key->swizzles[s], i) == SWIZZLE_W) {
++                     key->swizzles[s] &= ~(0x7 << (3 * i));
++                     key->swizzles[s] |= SWIZZLE_ONE << (3 * i);
++                  }
++               }
++            }
++         } else if (!is_cube) {
++            key->gfx6_gather_wa[s] =
++               screen->vtbl.gather_compare_wa(ice->state.shaders[stage].samplers[s], format);
++         }
++      }
+    }
+ }
+ 
+@@ -973,13 +1007,33 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+                      tex->component = 2;
+             }
+ 
+-            if (is_gather && devinfo->ver == 6 && key->gfx6_gather_wa[tex->texture_index]) {
++            const uint8_t gather_wa = is_gather ? key->gfx6_gather_wa[tex->texture_index] : 0;
++
++            if (gather_wa & ELK_WA_COMPARE) {
++               if (tex->is_shadow) {
++                  const enum compare_func func = (gather_wa >> ELK_WA_COMPARE_FUNC_SHIFT) & 7;
++                  nir_def *ref = nir_steal_tex_src(tex, nir_tex_src_comparator);
++
++                  tex->is_shadow = false;
++                  tex->is_new_style_shadow = false;
++                  tex->component = 0;
++
++                  b.cursor = nir_after_instr(instr);
++                  if (gather_wa & ELK_WA_COMPARE_UNORM)
++                     ref = nir_fsat(&b, ref);
++
++                  nir_def *val = nir_b2f32(&b, nir_compare_func(&b, func, ref, &tex->def));
++                  nir_def_rewrite_uses_after(&tex->def, val);
++               }
++            } else if (gather_wa) {
+                b.cursor = nir_after_instr(instr);
+                enum elk_gfx6_gather_sampler_wa wa = key->gfx6_gather_wa[tex->texture_index];
+                int width = (wa & ELK_WA_8BIT) ? 8 : 16;
++               if ((wa & ELK_WA_8BIT) && (wa & ELK_WA_16BIT))
++                  width = tex->component == 3 ? 2 : 10;
+ 
+                nir_def *val = nir_fmul_imm(&b, &tex->def, (1 << width) - 1);
+-               val = nir_f2u32(&b, val);
++               val = nir_f2u32(&b, devinfo->ver == 7 ? nir_fround_even(&b, val) : val);
+                if (wa & ELK_WA_SIGN) {
+                   val = nir_ishl_imm(&b, val, 32 - width);
+                   val = nir_ishr_imm(&b, val, 32 - width);
+@@ -3036,7 +3090,9 @@ bind_shader_state(struct crocus_context *ice,
+    const struct shader_info *new_info = ish ? &ish->nir->info : NULL;
+ 
+    if ((old_info ? BITSET_LAST_BIT(old_info->textures_used) : 0) !=
+-       (new_info ? BITSET_LAST_BIT(new_info->textures_used) : 0)) {
++       (new_info ? BITSET_LAST_BIT(new_info->textures_used) : 0) ||
++       (old_info && old_info->uses_texture_gather) !=
++       (new_info && new_info->uses_texture_gather)) {
+       ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_SAMPLER_STATES_VS << stage;
+    }
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.h b/src/gallium/drivers/crocus/crocus_screen.h
+index 5b49e7e..f961290 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.h
++++ b/src/gallium/drivers/crocus/crocus_screen.h
+@@ -139,6 +139,8 @@ struct crocus_vtable {
+    void (*fill_clamp_mask)(const struct crocus_sampler_state *state,
+                            int s,
+                            uint32_t *clamp_mask);
++   uint8_t (*gather_compare_wa)(const struct crocus_sampler_state *state,
++                                enum pipe_format format);
+    void (*lost_genx_state)(struct crocus_context *ice, struct crocus_batch *batch);
+ 
+    void (*finish_batch)(struct crocus_batch *batch); /* haswell only */
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index f5e2f05..7402c9b 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -2644,7 +2644,8 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+              * integer formats.  Fall back to CLAMP for now.
+              */
+             if (state->pstate.seamless_cube_map &&
+-                !(GFX_VERx10 == 70 && util_format_is_pure_integer(tex->base.format)))
++                !(GFX_VERx10 == 70 && !info->uses_texture_gather &&
++                  util_format_is_pure_integer(tex->base.format)))
+                wa = SAMP_CUBE_CUBE;
+             else
+                wa = SAMP_CUBE_CLAMP;
+@@ -2661,6 +2662,43 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+    }
+ }
+ 
++#if GFX_VERx10 == 70
++static enum isl_format
++gfx7_cube_gather_format(enum isl_format format)
++{
++   switch (format) {
++   case ISL_FORMAT_R8_SINT:
++   case ISL_FORMAT_R8_UINT:
++      return ISL_FORMAT_R8_UNORM;
++   case ISL_FORMAT_R8G8_SINT:
++   case ISL_FORMAT_R8G8_UINT:
++      return ISL_FORMAT_R8G8_UNORM;
++   case ISL_FORMAT_R8G8B8A8_SINT:
++   case ISL_FORMAT_R8G8B8A8_UINT:
++      return ISL_FORMAT_R8G8B8A8_UNORM;
++   case ISL_FORMAT_R10G10B10A2_UINT:
++      return ISL_FORMAT_R10G10B10A2_UNORM;
++   case ISL_FORMAT_R16_SINT:
++   case ISL_FORMAT_R16_UINT:
++      return ISL_FORMAT_R16_UNORM;
++   case ISL_FORMAT_R16G16_SINT:
++   case ISL_FORMAT_R16G16_UINT:
++      return ISL_FORMAT_R16G16_UNORM;
++   case ISL_FORMAT_R16G16B16A16_SINT:
++   case ISL_FORMAT_R16G16B16A16_UINT:
++      return ISL_FORMAT_R16G16B16A16_UNORM;
++   case ISL_FORMAT_R32_SINT:
++   case ISL_FORMAT_R32_UINT:
++      return ISL_FORMAT_R32_FLOAT;
++   case ISL_FORMAT_R32G32B32A32_SINT:
++   case ISL_FORMAT_R32G32B32A32_UINT:
++      return ISL_FORMAT_R32G32B32A32_FLOAT;
++   default:
++      return format;
++   }
++}
++#endif
++
+ /**
+  * The pipe->create_sampler_view() driver hook.
+  */
+@@ -2771,6 +2809,12 @@ crocus_create_sampler_view(struct pipe_context *ctx,
+ #endif
+    }
+ #endif
++#if GFX_VERx10 == 70
++   if (tmpl->target == PIPE_TEXTURE_CUBE ||
++       tmpl->target == PIPE_TEXTURE_CUBE_ARRAY)
++      isv->gather_view.format =
++         gfx7_cube_gather_format(isv->gather_view.format);
++#endif
+ #if GFX_VER == 6
+    /* Sandybridge's gather4 message is broken for integer formats.
+     * To work around this, we pretend the surface is UNORM for
+@@ -9201,6 +9245,24 @@ static void update_so_strides(struct crocus_context *ice,
+ }
+ #endif
+ 
++static uint8_t
++crocus_gather_compare_wa(const struct crocus_sampler_state *samp,
++                         enum pipe_format pformat)
++{
++   if (!samp || samp->pstate.compare_mode != PIPE_TEX_COMPARE_R_TO_TEXTURE)
++      return 0;
++
++   if (samp->pstate.wrap_s != PIPE_TEX_WRAP_MIRROR_REPEAT &&
++       samp->pstate.wrap_s != PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE &&
++       samp->pstate.wrap_t != PIPE_TEX_WRAP_MIRROR_REPEAT &&
++       samp->pstate.wrap_t != PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE)
++      return 0;
++
++   return ELK_WA_COMPARE |
++          samp->pstate.compare_func << ELK_WA_COMPARE_FUNC_SHIFT |
++          (util_format_is_float(pformat) ? 0 : ELK_WA_COMPARE_UNORM);
++}
++
+ static void crocus_fill_clamp_mask(const struct crocus_sampler_state *samp,
+                                    int s,
+                                    uint32_t *clamp_mask)
+@@ -9286,6 +9348,7 @@ genX(crocus_init_screen_state)(struct crocus_screen *screen)
+    screen->vtbl.calculate_urb_fence = crocus_calculate_urb_fence;
+ #endif
+    screen->vtbl.fill_clamp_mask = crocus_fill_clamp_mask;
++   screen->vtbl.gather_compare_wa = crocus_gather_compare_wa;
+    screen->vtbl.batch_reset_dirty = crocus_batch_reset_dirty;
+    screen->vtbl.translate_prim_type = translate_prim_type;
+ #if GFX_VER >= 6
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index b381f55..3ea1fc6 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -151,6 +151,9 @@ enum PACKED elk_gfx6_gather_sampler_wa {
+    ELK_WA_SIGN = 1,      /* whether we need to sign extend */
+    ELK_WA_8BIT = 2,      /* if we have an 8bit format needing wa */
+    ELK_WA_16BIT = 4,     /* if we have a 16bit format needing wa */
++   ELK_WA_COMPARE = 8,
++   ELK_WA_COMPARE_FUNC_SHIFT = 4,
++   ELK_WA_COMPARE_UNORM = 128,
+ };
+ 
+ #define ELK_MAX_SAMPLERS 32
+-- 
+2.56.1
+

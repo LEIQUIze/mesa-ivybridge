@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:58:08 +0000
+Subject: [PATCH] ivb-0043
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_device.c           |  14 +-
+ .../anv_nir_apply_pipeline_layout.c           | 184 +++++++++++++++++-
+ src/intel/vulkan_hasvk/anv_pipeline.c         |  11 ++
+ src/intel/vulkan_hasvk/anv_pipeline_cache.c   |   6 +
+ src/intel/vulkan_hasvk/anv_private.h          |   8 +
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  72 ++++++-
+ 6 files changed, 285 insertions(+), 10 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 6ac7279..416705d 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -349,6 +349,10 @@ get_features(const struct anv_physical_device *pdevice,
+       isl_format_supports_sampling(&pdevice->info,
+                                    ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
+ 
++   const char *engine = pdevice->instance->vk.app_info.engine_name;
++   const bool has_sampler_heap = pdevice->info.verx10 == 70 &&
++                                 engine && !strcmp(engine, "DXVK");
++
+    *features = (struct vk_features) {
+       /* Vulkan 1.0 */
+       .robustBufferAccess                       = true,
+@@ -423,7 +427,7 @@ get_features(const struct anv_physical_device *pdevice,
+       .shaderFloat16                       = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
+       .shaderInt8                          = pdevice->has_small_ints,
+ 
+-      .descriptorIndexing                                 = false,
++      .descriptorIndexing                                 = has_sampler_heap,
+       .shaderInputAttachmentArrayDynamicIndexing          = false,
+       .shaderUniformTexelBufferArrayDynamicIndexing       = false,
+       .shaderStorageTexelBufferArrayDynamicIndexing       = false,
+@@ -435,15 +439,15 @@ get_features(const struct anv_physical_device *pdevice,
+       .shaderUniformTexelBufferArrayNonUniformIndexing    = false,
+       .shaderStorageTexelBufferArrayNonUniformIndexing    = false,
+       .descriptorBindingUniformBufferUpdateAfterBind      = false,
+-      .descriptorBindingSampledImageUpdateAfterBind       = false,
++      .descriptorBindingSampledImageUpdateAfterBind       = has_sampler_heap,
+       .descriptorBindingStorageImageUpdateAfterBind       = false,
+       .descriptorBindingStorageBufferUpdateAfterBind      = false,
+       .descriptorBindingUniformTexelBufferUpdateAfterBind = false,
+       .descriptorBindingStorageTexelBufferUpdateAfterBind = false,
+-      .descriptorBindingUpdateUnusedWhilePending          = false,
+-      .descriptorBindingPartiallyBound                    = false,
++      .descriptorBindingUpdateUnusedWhilePending          = has_sampler_heap,
++      .descriptorBindingPartiallyBound                    = has_sampler_heap,
+       .descriptorBindingVariableDescriptorCount           = false,
+-      .runtimeDescriptorArray                             = false,
++      .runtimeDescriptorArray                             = has_sampler_heap,
+ 
+       .samplerFilterMinmax                 = false,
+       .scalarBlockLayout                   = true,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 84d4f88..08f358c 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -32,6 +32,7 @@
+  */
+ #define MAX_SAMPLER_TABLE_SIZE 128
+ #define BINDLESS_OFFSET        255
++#define PUSH_INDEXED_OFFSET    254
+ 
+ #define sizeof_field(type, field) sizeof(((type *)0)->field)
+ 
+@@ -39,6 +40,7 @@ struct apply_pipeline_layout_state {
+    const struct anv_physical_device *pdevice;
+ 
+    const struct anv_pipeline_layout *layout;
++   struct anv_pipeline_bind_map *map;
+    nir_address_format ssbo_addr_format;
+    nir_address_format ubo_addr_format;
+ 
+@@ -1001,6 +1003,150 @@ lower_base_workgroup_id(nir_builder *b, nir_intrinsic_instr *intrin,
+    return true;
+ }
+ 
++static nir_def *
++build_sampler_slot(nir_builder *b, const struct anv_pipeline_binding *entry,
++                   struct apply_pipeline_layout_state *state)
++{
++   struct anv_pipeline_bind_map *map = state->map;
++
++   for (unsigned i = 0; i < map->sampler_count; i++) {
++      if (!memcmp(&map->sampler_to_descriptor[i], entry, sizeof(*entry)))
++         return nir_imm_int(b, i);
++   }
++
++   if (map->sampler_count >= MAX_GFX7_SAMPLERS) {
++      map->has_unknown_sampler_index = true;
++      return nir_imm_int(b, 0);
++   }
++
++   map->sampler_to_descriptor[map->sampler_count] = *entry;
++   return nir_imm_int(b, map->sampler_count++);
++}
++
++static nir_def *
++build_push_indexed_sampler(nir_builder *b, nir_scalar s,
++                           unsigned shift, unsigned bits,
++                           const struct anv_pipeline_binding *base,
++                           unsigned array_size,
++                           struct apply_pipeline_layout_state *state)
++{
++   s = nir_scalar_chase_movs(s);
++
++   struct anv_pipeline_binding entry = *base;
++
++   if (shift >= s.def->bit_size || nir_scalar_is_undef(s))
++      return build_sampler_slot(b, &entry, state);
++
++   bits = MIN2(bits, s.def->bit_size - shift);
++
++   if (nir_scalar_is_const(s)) {
++      const uint32_t index =
++         (nir_scalar_as_uint(s) >> shift) & BITFIELD_MASK(bits);
++      entry.index += MIN2(index, array_size - 1);
++      return build_sampler_slot(b, &entry, state);
++   }
++
++   if (nir_scalar_is_intrinsic(s) &&
++       nir_scalar_intrinsic_op(s) == nir_intrinsic_load_push_constant) {
++      nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
++
++      if (nir_src_is_const(load->src[0])) {
++         const unsigned bit = (nir_intrinsic_base(load) +
++                               nir_src_as_uint(load->src[0])) * 8 +
++                              s.comp * s.def->bit_size + shift;
++
++         if (bit % 8 == 0 && (bits == 8 || bits == 16 || bits == 32) &&
++             bit + bits <= MAX_PUSH_CONSTANTS_SIZE * 8) {
++            entry.push_index_bits = bits;
++            entry.push_index_offset = bit / 8;
++            return build_sampler_slot(b, &entry, state);
++         }
++      }
++   } else if (nir_scalar_is_alu(s)) {
++      const nir_scalar src0 = nir_scalar_chase_alu_src(s, 0);
++
++      switch (nir_scalar_alu_op(s)) {
++      case nir_op_u2u8:
++      case nir_op_u2u16:
++      case nir_op_u2u32:
++         return build_push_indexed_sampler(b, src0, shift, bits, base,
++                                           array_size, state);
++
++      case nir_op_iand: {
++         const nir_scalar src1 = nir_scalar_chase_alu_src(s, 1);
++         if (!nir_scalar_is_const(src1))
++            break;
++
++         const uint32_t mask =
++            (nir_scalar_as_uint(src1) >> shift) & BITFIELD_MASK(bits);
++         if (mask == 0 || (mask & (mask + 1)) != 0)
++            break;
++
++         return build_push_indexed_sampler(b, src0, shift, util_bitcount(mask),
++                                           base, array_size, state);
++      }
++
++      case nir_op_ushr: {
++         const nir_scalar src1 = nir_scalar_chase_alu_src(s, 1);
++         if (!nir_scalar_is_const(src1))
++            break;
++
++         shift += nir_scalar_as_uint(src1) & (s.def->bit_size - 1);
++         return build_push_indexed_sampler(b, src0, shift, bits, base,
++                                           array_size, state);
++      }
++
++      case nir_op_extract_u8:
++      case nir_op_extract_u16: {
++         const nir_scalar src1 = nir_scalar_chase_alu_src(s, 1);
++         const unsigned size =
++            nir_scalar_alu_op(s) == nir_op_extract_u8 ? 8 : 16;
++         if (!nir_scalar_is_const(src1) || shift >= size)
++            break;
++
++         return build_push_indexed_sampler(b, src0,
++                                           shift +
++                                           nir_scalar_as_uint(src1) * size,
++                                           MIN2(bits, size - shift), base,
++                                           array_size, state);
++      }
++
++      case nir_op_ubfe:
++      case nir_op_ubitfield_extract: {
++         const nir_scalar src1 = nir_scalar_chase_alu_src(s, 1);
++         const nir_scalar src2 = nir_scalar_chase_alu_src(s, 2);
++         if (!nir_scalar_is_const(src1) || !nir_scalar_is_const(src2))
++            break;
++
++         const unsigned size = nir_scalar_as_uint(src2);
++         if (size > 32 || shift >= size)
++            break;
++
++         return build_push_indexed_sampler(b, src0,
++                                           shift + nir_scalar_as_uint(src1),
++                                           MIN2(bits, size - shift), base,
++                                           array_size, state);
++      }
++
++      case nir_op_bcsel: {
++         nir_def *slot1 =
++            build_push_indexed_sampler(b, nir_scalar_chase_alu_src(s, 1),
++                                       shift, bits, base, array_size, state);
++         nir_def *slot2 =
++            build_push_indexed_sampler(b, nir_scalar_chase_alu_src(s, 2),
++                                       shift, bits, base, array_size, state);
++         return nir_bcsel(b, nir_mov_scalar(b, src0), slot1, slot2);
++      }
++
++      default:
++         break;
++      }
++   }
++
++   state->map->has_unknown_sampler_index = true;
++   return nir_imm_int(b, 0);
++}
++
+ static void
+ lower_tex_deref(nir_builder *b, nir_tex_instr *tex,
+                 nir_tex_src_type deref_src_type,
+@@ -1031,7 +1177,29 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex,
+ 
+    nir_tex_src_type offset_src_type;
+    nir_def *index = NULL;
+-   if (binding_offset > MAX_BINDING_TABLE_SIZE) {
++   if (binding_offset == PUSH_INDEXED_OFFSET) {
++      const struct anv_pipeline_binding entry = {
++         .set = set,
++         .index = state->layout->set[set].layout->binding[binding]
++                     .descriptor_index,
++         .integer_cube_sampler = tex_needs_integer_cube_sampler(state, tex),
++      };
++      nir_def *array_index = deref->deref_type == nir_deref_type_var ?
++                             nir_imm_int(b, 0) : deref->arr.index.ssa;
++
++      assert(plane == 0);
++      nir_def *slot =
++         build_push_indexed_sampler(b, nir_get_scalar(array_index, 0), 0, 32,
++                                    &entry, array_size, state);
++
++      offset_src_type = nir_tex_src_sampler_offset;
++      if (nir_scalar_is_const(nir_get_scalar(slot, 0))) {
++         *base_index = nir_scalar_as_uint(nir_get_scalar(slot, 0));
++      } else {
++         *base_index = 0;
++         index = slot;
++      }
++   } else if (binding_offset > MAX_BINDING_TABLE_SIZE) {
+       const unsigned plane_offset =
+          plane * sizeof(struct anv_sampled_image_descriptor);
+ 
+@@ -1690,6 +1858,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    struct apply_pipeline_layout_state state = {
+       .pdevice = pdevice,
+       .layout = layout,
++      .map = map,
+       .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, robust_flags),
+       .ubo_addr_format = anv_nir_ubo_addr_format(pdevice, robust_flags),
+       .lowered_instrs = _mesa_pointer_set_create(mem_ctx),
+@@ -1801,6 +1970,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    qsort(infos, used_binding_count, sizeof(struct binding_info),
+          compare_binding_infos);
+ 
++   bool has_push_indexed_samplers = false;
+    for (unsigned i = 0; i < used_binding_count; i++) {
+       unsigned set = infos[i].set, b = infos[i].binding;
+       const struct anv_descriptor_set_binding_layout *binding =
+@@ -1863,7 +2033,14 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       }
+ 
+       if (binding->data & ANV_DESCRIPTOR_SAMPLER_STATE) {
+-         if (map->sampler_count + array_size > MAX_SAMPLER_TABLE_SIZE ||
++         if (pdevice->info.verx10 == 70 &&
++             (map->sampler_count + array_size > MAX_GFX7_SAMPLERS ||
++              anv_descriptor_requires_bindless(pdevice, binding, true))) {
++            state.set[set].sampler_offsets[b] = PUSH_INDEXED_OFFSET;
++            state.set[set].integer_cube_sampler_offsets[b] =
++               PUSH_INDEXED_OFFSET;
++            has_push_indexed_samplers = true;
++         } else if (map->sampler_count + array_size > MAX_SAMPLER_TABLE_SIZE ||
+              anv_descriptor_requires_bindless(pdevice, binding, true)) {
+             /* If this descriptor doesn't fit in the binding table or if it
+              * requires bindless for some reason, flag it as bindless.
+@@ -1890,6 +2067,9 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       }
+    }
+ 
++   if (has_push_indexed_samplers)
++      nir_opt_constant_folding(shader);
++
+    nir_foreach_image_variable(var, shader) {
+       const uint32_t set = var->data.descriptor_set;
+       const uint32_t binding = var->data.binding;
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index a5f25d5..906ce6b 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -1322,6 +1322,12 @@ anv_graphics_pipeline_compile(struct anv_graphics_pipeline *pipeline,
+       void *stage_ctx = ralloc_context(NULL);
+ 
+       anv_pipeline_lower_nir(&pipeline->base, stage_ctx, &stages[s], layout);
++      if (stages[s].bind_map.has_unknown_sampler_index) {
++         ralloc_free(stage_ctx);
++         result = vk_errorf(pipeline, VK_ERROR_UNKNOWN,
++                            "unsupported sampler array index");
++         goto fail;
++      }
+ 
+       if (prev_stage && s < MESA_SHADER_FRAGMENT) {
+          prev_stage->nir->info.outputs_written |= stages[s].nir->info.inputs_read &
+@@ -1519,6 +1525,11 @@ anv_pipeline_compile_cs(struct anv_compute_pipeline *pipeline,
+       }
+ 
+       anv_pipeline_lower_nir(&pipeline->base, mem_ctx, &stage, layout);
++      if (stage.bind_map.has_unknown_sampler_index) {
++         ralloc_free(mem_ctx);
++         return vk_errorf(pipeline, VK_ERROR_UNKNOWN,
++                          "unsupported sampler array index");
++      }
+ 
+       unsigned local_size = stage.nir->info.workgroup_size[0] *
+                             stage.nir->info.workgroup_size[1] *
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline_cache.c b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+index ec4c0bb..7a1d2dc 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline_cache.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+@@ -162,6 +162,12 @@ anv_shader_bin_create(struct anv_device *device,
+                 bind_map->sampler_count);
+    shader->bind_map.sampler_to_descriptor = sampler_to_descriptor;
+ 
++   shader->bind_map.has_push_indexed_samplers = false;
++   for (unsigned i = 0; i < bind_map->sampler_count; i++) {
++      if (sampler_to_descriptor[i].push_index_bits > 0)
++         shader->bind_map.has_push_indexed_samplers = true;
++   }
++
+    return shader;
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 453c3b1..b24acf3 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1926,6 +1926,10 @@ struct anv_pipeline_binding {
+    uint8_t ubo_block_surface;
+ 
+    uint8_t integer_cube_sampler;
++
++   uint8_t push_index_bits;
++   uint16_t push_index_offset;
++   uint16_t pad;
+ };
+ 
+ struct anv_push_range {
+@@ -2493,6 +2497,7 @@ struct anv_cmd_state {
+    struct anv_xfb_binding                       xfb_bindings[MAX_XFB_BUFFERS];
+    struct anv_state                             binding_tables[MESA_VULKAN_SHADER_STAGES];
+    struct anv_state                             samplers[MESA_VULKAN_SHADER_STAGES];
++   uint32_t                                     sampler_indices[MESA_VULKAN_SHADER_STAGES][MAX_GFX7_SAMPLERS];
+ 
+    unsigned char                                sampler_blake3s[MESA_VULKAN_SHADER_STAGES][BLAKE3_KEY_LEN];
+    unsigned char                                surface_blake3s[MESA_VULKAN_SHADER_STAGES][BLAKE3_KEY_LEN];
+@@ -2719,6 +2724,9 @@ struct anv_pipeline_bind_map {
+    struct anv_pipeline_binding *                sampler_to_descriptor;
+ 
+    struct anv_push_range                        push_ranges[4];
++
++   bool                                         has_push_indexed_samplers;
++   bool                                         has_unknown_sampler_index;
+ };
+ 
+ struct anv_shader_bin {
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 961d3d0..1e3dc07 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2490,12 +2490,23 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++static uint32_t
++get_sampler_index(const struct anv_cmd_pipeline_state *pipe_state,
++                  const struct anv_pipeline_binding *binding)
++{
++   uint32_t index = 0;
++   memcpy(&index, pipe_state->push_constants.client_data +
++                  binding->push_index_offset, binding->push_index_bits / 8);
++   return binding->index + index;
++}
++
+ static VkResult
+ emit_samplers(struct anv_cmd_buffer *cmd_buffer,
+               struct anv_cmd_pipeline_state *pipe_state,
+               struct anv_shader_bin *shader,
+               struct anv_state *state)
+ {
++   uint32_t *indices = cmd_buffer->state.sampler_indices[shader->stage];
+    struct anv_pipeline_bind_map *map = &shader->bind_map;
+    if (map->sampler_count == 0) {
+       *state = (struct anv_state) { 0, };
+@@ -2510,8 +2521,20 @@ emit_samplers(struct anv_cmd_buffer *cmd_buffer,
+ 
+    for (uint32_t s = 0; s < map->sampler_count; s++) {
+       struct anv_pipeline_binding *binding = &map->sampler_to_descriptor[s];
+-      const struct anv_descriptor *desc =
+-         &pipe_state->descriptors[binding->set]->descriptors[binding->index];
++      const struct anv_descriptor_set *set =
++         pipe_state->descriptors[binding->set];
++      const uint32_t index = get_sampler_index(pipe_state, binding);
++
++      if (binding->push_index_bits > 0) {
++         assert(s < MAX_GFX7_SAMPLERS);
++         indices[s] = index;
++
++         memset(state->map + (s * 16), 0, 16);
++         if (index >= set->descriptor_count)
++            continue;
++      }
++
++      const struct anv_descriptor *desc = &set->descriptors[index];
+ 
+       if (desc->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+           desc->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+@@ -2534,6 +2557,41 @@ emit_samplers(struct anv_cmd_buffer *cmd_buffer,
+    return VK_SUCCESS;
+ }
+ 
++static void
++flush_push_indexed_samplers(struct anv_cmd_buffer *cmd_buffer,
++                            struct anv_cmd_pipeline_state *pipe_state,
++                            const VkShaderStageFlags dirty,
++                            struct anv_shader_bin **shaders,
++                            uint32_t num_shaders)
++{
++   for (uint32_t i = 0; i < num_shaders; i++) {
++      if (!shaders[i] || !shaders[i]->bind_map.has_push_indexed_samplers)
++         continue;
++
++      const mesa_shader_stage stage = shaders[i]->stage;
++      if ((mesa_to_vk_shader_stage(stage) & dirty) == 0)
++         continue;
++
++      const struct anv_pipeline_bind_map *map = &shaders[i]->bind_map;
++      const uint32_t *indices = cmd_buffer->state.sampler_indices[stage];
++      bool changed = false;
++      for (uint32_t s = 0; s < map->sampler_count && !changed; s++) {
++         const struct anv_pipeline_binding *binding =
++            &map->sampler_to_descriptor[s];
++         changed = binding->push_index_bits > 0 &&
++                   indices[s] != get_sampler_index(pipe_state, binding);
++      }
++
++      if (!changed)
++         continue;
++
++      VkResult result = emit_samplers(cmd_buffer, pipe_state, shaders[i],
++                                      &cmd_buffer->state.samplers[stage]);
++      if (result != VK_SUCCESS)
++         anv_batch_set_error(&cmd_buffer->batch, result);
++   }
++}
++
+ static uint32_t
+ flush_descriptor_sets(struct anv_cmd_buffer *cmd_buffer,
+                       struct anv_cmd_pipeline_state *pipe_state,
+@@ -3460,6 +3518,11 @@ genX(cmd_buffer_flush_gfx_state)(struct anv_cmd_buffer *cmd_buffer)
+       cmd_buffer->state.descriptors_dirty &= ~dirty;
+    }
+ 
++   flush_push_indexed_samplers(cmd_buffer, &cmd_buffer->state.gfx.base,
++                               cmd_buffer->state.push_constants_dirty & ~dirty,
++                               pipeline->shaders,
++                               ARRAY_SIZE(pipeline->shaders));
++
+    if (dirty || cmd_buffer->state.push_constants_dirty) {
+       /* Because we're pushing UBOs, we have to push whenever either
+        * descriptors or push constants is dirty.
+@@ -4557,7 +4620,10 @@ genX(cmd_buffer_flush_compute_state)(struct anv_cmd_buffer *cmd_buffer)
+    }
+ 
+    if ((cmd_buffer->state.descriptors_dirty & VK_SHADER_STAGE_COMPUTE_BIT) ||
+-       cmd_buffer->state.compute.pipeline_dirty) {
++       cmd_buffer->state.compute.pipeline_dirty ||
++       (pipeline->cs->bind_map.has_push_indexed_samplers &&
++        (cmd_buffer->state.push_constants_dirty &
++         VK_SHADER_STAGE_COMPUTE_BIT))) {
+       flush_descriptor_sets(cmd_buffer,
+                             &cmd_buffer->state.compute.base,
+                             VK_SHADER_STAGE_COMPUTE_BIT,
+-- 
+2.56.1
+

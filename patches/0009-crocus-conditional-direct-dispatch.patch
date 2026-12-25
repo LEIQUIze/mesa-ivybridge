@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:05:53 +0000
+Subject: [PATCH] ivb-0009
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_draw.c   | 4 ++--
+ src/gallium/drivers/crocus/crocus_query.c  | 6 +++---
+ src/gallium/drivers/crocus/crocus_screen.h | 2 +-
+ src/gallium/drivers/crocus/crocus_state.c  | 9 ++++++++-
+ 4 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_draw.c b/src/gallium/drivers/crocus/crocus_draw.c
+index 3b3d73d..a25a65c 100644
+--- a/src/gallium/drivers/crocus/crocus_draw.c
++++ b/src/gallium/drivers/crocus/crocus_draw.c
+@@ -510,8 +510,8 @@ crocus_launch_grid(struct pipe_context *ctx, const struct pipe_grid_info *grid)
+ 
+    crocus_update_grid_size_resource(ice, grid);
+ 
+-   if (ice->state.compute_predicate) {
+-      screen->vtbl.emit_compute_predicate(batch);
++   if (screen->devinfo.ver >= 8 && ice->state.compute_predicate) {
++      screen->vtbl.emit_compute_predicate(batch, false);
+       ice->state.compute_predicate = NULL;
+    }
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_query.c b/src/gallium/drivers/crocus/crocus_query.c
+index edb6251..c7f0d4f 100644
+--- a/src/gallium/drivers/crocus/crocus_query.c
++++ b/src/gallium/drivers/crocus/crocus_query.c
+@@ -1003,14 +1003,14 @@ crocus_resolve_conditional_render(struct crocus_context *ice)
+ 
+ #if GFX_VER >= 7
+ static void
+-crocus_emit_compute_predicate(struct crocus_batch *batch)
++crocus_emit_compute_predicate(struct crocus_batch *batch, bool combine)
+ {
+    struct crocus_context *ice = batch->ice;
+    struct crocus_screen *screen = batch->screen;
+    struct crocus_bo *bo = ice->state.compute_predicate;
+    const uint32_t offset = ice->state.compute_predicate_offset;
+-   unsigned mi_predicate = MI_PREDICATE | MI_PREDICATE_COMBINEOP_SET |
+-      MI_PREDICATE_COMPAREOP_SRCS_EQUAL;
++   unsigned mi_predicate = MI_PREDICATE | MI_PREDICATE_COMPAREOP_SRCS_EQUAL |
++      (combine ? MI_PREDICATE_COMBINEOP_AND : MI_PREDICATE_COMBINEOP_SET);
+ 
+ #if GFX_VERx10 >= 75
+    screen->vtbl.load_register_mem32(batch, MI_PREDICATE_SRC0, bo, offset);
+diff --git a/src/gallium/drivers/crocus/crocus_screen.h b/src/gallium/drivers/crocus/crocus_screen.h
+index 8a58bbd..3b590c6 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.h
++++ b/src/gallium/drivers/crocus/crocus_screen.h
+@@ -76,7 +76,7 @@ struct crocus_vtable {
+    void (*rebind_buffer)(struct crocus_context *ice,
+                          struct crocus_resource *res);
+    void (*resolve_conditional_render)(struct crocus_context *ice);
+-   void (*emit_compute_predicate)(struct crocus_batch *batch);
++   void (*emit_compute_predicate)(struct crocus_batch *batch, bool combine);
+    void (*load_register_reg32)(struct crocus_batch *batch, uint32_t dst,
+                                uint32_t src);
+    void (*load_register_reg64)(struct crocus_batch *batch, uint32_t dst,
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 8620146..499e6fb 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -8262,9 +8262,16 @@ crocus_upload_compute_state(struct crocus_context *ice,
+ #endif
+    }
+ 
++   const bool conditional = GFX_VER == 7 && ice->state.compute_predicate &&
++      ice->state.predicate == CROCUS_PREDICATE_STATE_USE_BIT;
++
++   if (conditional)
++      batch->screen->vtbl.emit_compute_predicate(batch, grid->indirect != NULL);
++
+    crocus_emit_cmd(batch, GENX(GPGPU_WALKER), ggw) {
+       ggw.IndirectParameterEnable    = grid->indirect != NULL;
+-      ggw.PredicateEnable            = GFX_VER <= 7 && grid->indirect != NULL;
++      ggw.PredicateEnable            = GFX_VER <= 7 &&
++                                       (grid->indirect != NULL || conditional);
+       ggw.SIMDSize                   = dispatch.simd_size / 16;
+       ggw.ThreadDepthCounterMaximum  = 0;
+       ggw.ThreadHeightCounterMaximum = 0;
+-- 
+2.56.1
+

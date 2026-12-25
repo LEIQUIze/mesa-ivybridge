@@ -1,0 +1,5 @@
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.tar.*
+*.core
+core

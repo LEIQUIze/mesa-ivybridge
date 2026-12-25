@@ -1,0 +1,693 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:40:41 +0000
+Subject: [PATCH] ivb-0021
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_context.c   |  3 +
+ src/gallium/drivers/crocus/crocus_context.h   |  4 +
+ src/gallium/drivers/crocus/crocus_program.c   | 42 +++++++--
+ src/gallium/drivers/crocus/crocus_state.c     | 37 ++++++--
+ src/intel/compiler/elk/elk_compiler.h         |  2 +
+ src/intel/compiler/elk/elk_fs_nir.cpp         | 30 +++++++
+ .../elk/elk_nir_lower_storage_image.c         |  2 +-
+ src/intel/vulkan_hasvk/anv_device.c           | 19 +++++
+ src/intel/vulkan_hasvk/anv_nir.h              |  1 +
+ .../anv_nir_apply_pipeline_layout.c           | 85 ++++++++++++++++++-
+ src/intel/vulkan_hasvk/anv_pipeline.c         |  7 ++
+ src/intel/vulkan_hasvk/anv_private.h          |  8 +-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      | 48 ++++++++++-
+ 13 files changed, 266 insertions(+), 22 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.c b/src/gallium/drivers/crocus/crocus_context.c
+index e344e62..128f1cf 100644
+--- a/src/gallium/drivers/crocus/crocus_context.c
++++ b/src/gallium/drivers/crocus/crocus_context.c
+@@ -277,6 +277,9 @@ crocus_create_context(struct pipe_screen *pscreen, void *priv, unsigned flags)
+    if (!crocus_init_identifier_bo(ice))
+       return NULL;
+ 
++   ice->ubo_block_surfaces = devinfo->verx10 == 70 &&
++                             (flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS);
++
+    genX_call(devinfo, crocus_init_state, ice);
+    genX_call(devinfo, crocus_init_blorp, ice);
+    genX_call(devinfo, crocus_init_query, ice);
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index 0312b55..6a7ebb2 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -358,6 +358,8 @@ struct crocus_binding_table {
+ 
+    /** Mask of surfaces used in each group. */
+    uint64_t used_mask[CROCUS_SURFACE_GROUP_COUNT];
++
++   bool ubo_block_surfaces;
+ };
+ 
+ /**
+@@ -446,6 +448,8 @@ struct crocus_context {
+    struct pipe_context ctx;
+    struct threaded_context *thrctx;
+ 
++   bool ubo_block_surfaces;
++
+    /** A debug callback for KHR_debug output. */
+    struct util_debug_callback dbg;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index a70a2b4..d11c214 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -52,6 +52,8 @@
+ #include "program/prog_instruction.h"
+ 
+ #define KEY_INIT_NO_ID()                              \
++   .base.robust_flags = ice->ubo_block_surfaces ?     \
++                        ELK_ROBUSTNESS_UBO : 0,       \
+    .base.tex.swizzles[0 ... ELK_MAX_SAMPLERS - 1] = 0x688
+ #define KEY_INIT()                                                        \
+    .base.program_string_id = ish->program_id,                             \
+@@ -807,7 +809,17 @@ rewrite_src_with_bti(nir_builder *b, struct crocus_binding_table *bt,
+ 
+    b->cursor = nir_before_instr(instr);
+    nir_def *bti;
+-   if (nir_src_is_const(*src)) {
++   if (group == CROCUS_SURFACE_GROUP_UBO && bt->ubo_block_surfaces) {
++      if (nir_src_is_const(*src)) {
++         uint32_t index = nir_src_as_uint(*src) * 2;
++         bti = nir_imm_intN_t(b, crocus_group_index_to_bti(bt, group, index) |
++                                 ELK_UBO_HAS_BLOCK_SURFACE,
++                              src->ssa->bit_size);
++      } else {
++         bti = nir_iadd_imm(b, nir_ishl_imm(b, src->ssa, 1),
++                            bt->offsets[group] | ELK_UBO_HAS_BLOCK_SURFACE);
++      }
++   } else if (nir_src_is_const(*src)) {
+       uint32_t index = nir_src_as_uint(*src);
+       bti = nir_imm_intN_t(b, crocus_group_index_to_bti(bt, group, index),
+                            src->ssa->bit_size);
+@@ -829,8 +841,12 @@ mark_used_with_src(struct crocus_binding_table *bt, nir_src *src,
+ 
+    if (nir_src_is_const(*src)) {
+       uint64_t index = nir_src_as_uint(*src);
++      const bool block =
++         group == CROCUS_SURFACE_GROUP_UBO && bt->ubo_block_surfaces;
++      if (block)
++         index *= 2;
+       assert(index < bt->sizes[group]);
+-      bt->used_mask[group] |= 1ull << index;
++      bt->used_mask[group] |= (block ? 3ull : 1ull) << index;
+    } else {
+       /* There's an indirect usage, we need all the surfaces. */
+       bt->used_mask[group] = BITFIELD64_MASK(bt->sizes[group]);
+@@ -856,6 +872,7 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+                            unsigned num_render_targets,
+                            unsigned num_system_values,
+                            unsigned num_cbufs,
++                           bool ubo_block_surfaces,
+                            const struct elk_sampler_prog_key_data *key)
+ {
+    const struct shader_info *info = &nir->info;
+@@ -909,6 +926,11 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+     * point of view, they're another UBO (at the end of the section).
+     */
+    bt->sizes[CROCUS_SURFACE_GROUP_UBO] = num_cbufs + 1;
++   if (ubo_block_surfaces &&
++       bt->sizes[CROCUS_SURFACE_GROUP_UBO] * 2 <= SURFACE_GROUP_MAX_ELEMENTS) {
++      bt->ubo_block_surfaces = true;
++      bt->sizes[CROCUS_SURFACE_GROUP_UBO] *= 2;
++   }
+ 
+    bt->sizes[CROCUS_SURFACE_GROUP_SSBO] = info->num_ssbos;
+ 
+@@ -1261,7 +1283,8 @@ crocus_compile_vs(struct crocus_context *ice,
+ 
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+-                              num_system_values, num_cbufs, &key->base.tex);
++                              num_system_values, num_cbufs,
++                              false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+       elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
+@@ -1473,7 +1496,8 @@ crocus_compile_tcs(struct crocus_context *ice,
+ 
+    crocus_lower_swizzles(nir, &key->base.tex);
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+-                              num_system_values, num_cbufs, &key->base.tex);
++                              num_system_values, num_cbufs,
++                              false, &key->base.tex);
+    if (can_push_ubo(devinfo))
+       elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
+ 
+@@ -1612,7 +1636,8 @@ crocus_compile_tes(struct crocus_context *ice,
+    crocus_lower_swizzles(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+-                              num_system_values, num_cbufs, &key->base.tex);
++                              num_system_values, num_cbufs,
++                              false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+       elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
+@@ -1755,7 +1780,8 @@ crocus_compile_gs(struct crocus_context *ice,
+    crocus_lower_swizzles(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+-                              num_system_values, num_cbufs, &key->base.tex);
++                              num_system_values, num_cbufs,
++                              false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+       elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
+@@ -1932,6 +1958,7 @@ crocus_compile_fs(struct crocus_context *ice,
+    crocus_setup_binding_table(devinfo, nir, &bt,
+                               MAX2(key->nr_color_regions, null_rts),
+                               num_system_values, num_cbufs,
++                              ice->ubo_block_surfaces,
+                               &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+@@ -2625,7 +2652,8 @@ crocus_compile_cs(struct crocus_context *ice,
+    crocus_lower_swizzles(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+-                              num_system_values, num_cbufs, &key->base.tex);
++                              num_system_values, num_cbufs,
++                              ice->ubo_block_surfaces, &key->base.tex);
+ 
+    struct elk_compile_cs_params params = {
+       .base = {
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 7402c9b..95c891b 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -5013,6 +5013,26 @@ emit_null_surface(struct crocus_batch *batch,
+    emit_sized_null_surface(batch, 1, 1, 1, 0, 0, out_offset);
+ }
+ 
++static void
++emit_null_image_surface(struct crocus_batch *batch,
++                        struct crocus_context *ice,
++                        uint32_t *out_offset)
++{
++#if GFX_VERx10 == 70
++   struct isl_device *isl_dev = &batch->screen->isl_dev;
++   uint32_t *surf = stream_state(batch, isl_dev->ss.size,
++                                 isl_dev->ss.align,
++                                 out_offset);
++
++   isl_null_fill_state(isl_dev, surf, .size = isl_extent3d(1, 1, 1));
++   surf[isl_dev->ss.addr_offset / 4] =
++      crocus_state_reloc(batch, *out_offset + isl_dev->ss.addr_offset,
++                         ice->workaround_bo, 0, RELOC_WRITE);
++#else
++   emit_null_surface(batch, out_offset);
++#endif
++}
++
+ static void
+ emit_null_fb_surface(struct crocus_batch *batch,
+                      struct crocus_context *ice,
+@@ -5237,7 +5257,8 @@ emit_grid(struct crocus_context *ice,
+ static uint32_t
+ emit_ubo_buffer(struct crocus_context *ice,
+                 struct crocus_batch *batch,
+-                struct pipe_constant_buffer *buffer)
++                struct pipe_constant_buffer *buffer,
++                bool block_surface)
+ {
+    UNUSED struct isl_device *isl_dev = &batch->screen->isl_dev;
+    uint32_t offset = 0;
+@@ -5249,10 +5270,11 @@ emit_ubo_buffer(struct crocus_context *ice,
+                                                        crocus_resource_bo(buffer->buffer),
+                                                        buffer->buffer_offset,
+                                                        RELOC_32BIT),
+-                         .size_B = buffer->buffer_size,
++                         .size_B = block_surface ? align(buffer->buffer_size, 16) :
++                                                   buffer->buffer_size,
+                          .format = 0,
+                          .swizzle = ISL_SWIZZLE_IDENTITY,
+-                         .stride_B = 1,
++                         .stride_B = block_surface ? 16 : 1,
+                          .mocs = crocus_mocs(crocus_resource_bo(buffer->buffer), isl_dev));
+ 
+    return offset;
+@@ -5576,12 +5598,15 @@ crocus_populate_binding_table(struct crocus_context *ice,
+       if (view->base.resource)
+          surf_offsets[s] = emit_image_view(ice, batch, view);
+       else
+-         emit_null_surface(batch, &surf_offsets[s]);
++         emit_null_image_surface(batch, ice, &surf_offsets[s]);
+       s++;
+    }
+    foreach_surface_used(i, CROCUS_SURFACE_GROUP_UBO) {
+-      if (shs->constbufs[i].buffer)
+-         surf_offsets[s] = emit_ubo_buffer(ice, batch, &shs->constbufs[i]);
++      const bool pairs = shader->bt.ubo_block_surfaces;
++      struct pipe_constant_buffer *cbuf = &shs->constbufs[pairs ? i / 2 : i];
++
++      if (cbuf->buffer)
++         surf_offsets[s] = emit_ubo_buffer(ice, batch, cbuf, pairs && (i & 1));
+       else
+          emit_null_surface(batch, &surf_offsets[s]);
+       s++;
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index 3ea1fc6..0488d57 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -158,6 +158,8 @@ enum PACKED elk_gfx6_gather_sampler_wa {
+ 
+ #define ELK_MAX_SAMPLERS 32
+ 
++#define ELK_UBO_HAS_BLOCK_SURFACE (1 << 8)
++
+ /* Provide explicit padding for each member, to ensure that the compiler
+  * initializes every bit in the shader cache keys.  The keys will be compared
+  * with memcmp.
+diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
+index a3e9c16..b1cf7f9 100644
+--- a/src/intel/compiler/elk/elk_fs_nir.cpp
++++ b/src/intel/compiler/elk/elk_fs_nir.cpp
+@@ -4354,6 +4354,32 @@ get_nir_image_intrinsic_image(nir_to_elk_state &ntb, const elk::fs_builder &bld,
+    return bld.emit_uniformize(surf_index);
+ }
+ 
++static elk_fs_reg
++select_ubo_surface(const elk::fs_builder &bld, const elk_fs_reg &surface,
++                   bool block_read)
++{
++   if (surface.file == IMM) {
++      const unsigned index = surface.ud & ~ELK_UBO_HAS_BLOCK_SURFACE;
++      const bool has_block_surface = surface.ud & ELK_UBO_HAS_BLOCK_SURFACE;
++      return elk_imm_ud(index + (block_read && has_block_surface ? 1 : 0));
++   }
++
++   const elk::fs_builder ubld = bld.exec_all().group(1, 0);
++   elk_fs_reg index = ubld.vgrf(ELK_REGISTER_TYPE_UD);
++   ubld.AND(index, retype(surface, ELK_REGISTER_TYPE_UD),
++            elk_imm_ud(~ELK_UBO_HAS_BLOCK_SURFACE));
++
++   if (block_read) {
++      elk_fs_reg has_block_surface = ubld.vgrf(ELK_REGISTER_TYPE_UD);
++      STATIC_ASSERT(ELK_UBO_HAS_BLOCK_SURFACE == 1 << 8);
++      ubld.SHR(has_block_surface, retype(surface, ELK_REGISTER_TYPE_UD),
++               elk_imm_ud(8));
++      ubld.ADD(index, component(index, 0), component(has_block_surface, 0));
++   }
++
++   return component(index, 0);
++}
++
+ static elk_fs_reg
+ get_nir_buffer_intrinsic_index(nir_to_elk_state &ntb, const elk::fs_builder &bld,
+                                nir_intrinsic_instr *instr)
+@@ -4951,6 +4977,10 @@ fs_nir_emit_intrinsic(nir_to_elk_state &ntb,
+       else
+          surface = get_nir_buffer_intrinsic_index(ntb, bld, instr);
+ 
++      if (devinfo->verx10 == 70 && surface.file != BAD_FILE)
++         surface = select_ubo_surface(bld, surface,
++                                      nir_src_is_const(instr->src[1]));
++
+       if (!nir_src_is_const(instr->src[1])) {
+          if (instr->intrinsic == nir_intrinsic_load_ubo) {
+             /* load_ubo with non-uniform offset */
+diff --git a/src/intel/compiler/elk/elk_nir_lower_storage_image.c b/src/intel/compiler/elk/elk_nir_lower_storage_image.c
+index 7bbd117..b7ec45a 100644
+--- a/src/intel/compiler/elk/elk_nir_lower_storage_image.c
++++ b/src/intel/compiler/elk/elk_nir_lower_storage_image.c
+@@ -47,7 +47,7 @@ image_coord_is_in_bounds(nir_builder *b, nir_deref_instr *deref,
+                          nir_def *coord)
+ {
+    nir_def *size = load_image_param(b, deref, SIZE);
+-   nir_def *cmp = nir_ilt(b, coord, size);
++   nir_def *cmp = nir_ult(b, coord, size);
+ 
+    unsigned coord_comps = glsl_get_sampler_coordinate_components(deref->type);
+    nir_def *in_bounds = nir_imm_true(b);
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 49a8e3c..74967d0 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2693,6 +2693,21 @@ VkResult anv_CreateDevice(
+                        .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
+    assert(device->null_surface_state.offset == 0);
+ 
++   if (device->info->verx10 == 70) {
++      result = anv_device_alloc_bo(device, "null storage", 4096, 0, 0,
++                                   &device->null_storage_bo);
++      if (result != VK_SUCCESS)
++         goto fail_trivial_batch_bo_and_scratch_pool;
++
++      device->null_storage_surface_state =
++         anv_state_pool_alloc(&device->surface_state_pool,
++                              device->isl_dev.ss.size,
++                              device->isl_dev.ss.align);
++      isl_null_fill_state(&device->isl_dev,
++                          device->null_storage_surface_state.map,
++                          .size = isl_extent3d(1, 1, 1));
++   }
++
+    if (physical_device->has_flat_buffer_access) {
+       device->flat_surface_state =
+          anv_state_pool_alloc(&device->surface_state_pool,
+@@ -2754,6 +2769,8 @@ VkResult anv_CreateDevice(
+    vk_pipeline_cache_destroy(device->default_pipeline_cache, NULL);
+  fail_trivial_batch_bo_and_scratch_pool:
+    anv_scratch_pool_finish(device, &device->scratch_pool);
++   if (device->null_storage_bo)
++      anv_device_release_bo(device, device->null_storage_bo);
+    anv_device_release_bo(device, device->trivial_batch_bo);
+  fail_workaround_bo:
+    anv_device_release_bo(device, device->workaround_bo);
+@@ -2832,6 +2849,8 @@ void anv_DestroyDevice(
+ 
+    anv_device_release_bo(device, device->workaround_bo);
+    anv_device_release_bo(device, device->trivial_batch_bo);
++   if (device->null_storage_bo)
++      anv_device_release_bo(device, device->null_storage_bo);
+ 
+    if (!anv_use_relocations(device->physical))
+       anv_state_pool_finish(&device->binding_table_pool);
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index b1bc7e6..61fe6f4 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -76,6 +76,7 @@ bool anv_nir_lower_ubo_loads(nir_shader *shader);
+ bool anv_nir_apply_pipeline_layout(nir_shader *shader,
+                                    const struct anv_physical_device *pdevice,
+                                    enum elk_robustness_flags robust_flags,
++                                   bool null_descriptors,
+                                    const struct anv_pipeline_layout *layout,
+                                    struct anv_pipeline_bind_map *map);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 1677a2f..7126915 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -48,6 +48,7 @@ struct apply_pipeline_layout_state {
+    bool uses_constants;
+    bool uses_flat;
+    bool has_dynamic_buffers;
++   bool ubo_block_surfaces;
+    uint8_t constants_offset;
+    uint8_t flat_offset;
+    struct {
+@@ -316,6 +317,11 @@ build_res_index(nir_builder *b, uint32_t set, uint32_t binding,
+          uint32_t surface_index = state->set[set].surface_offsets[binding];
+          assert(array_size > 0 && array_size <= UINT16_MAX);
+          assert(surface_index <= UINT16_MAX);
++         if (state->ubo_block_surfaces &&
++             (bind_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++              bind_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
++            surface_index |= ELK_UBO_HAS_BLOCK_SURFACE;
++         }
+          uint32_t packed = ((array_size - 1) << 16) | surface_index;
+          return nir_vec2(b, array_index, nir_imm_int(b, packed));
+       }
+@@ -447,6 +453,12 @@ build_buffer_addr_for_res_index(nir_builder *b,
+       nir_def *packed = nir_channel(b, res_index, 1);
+       nir_def *surface_index = nir_extract_u16(b, packed, nir_imm_int(b, 0));
+ 
++      if (state->ubo_block_surfaces) {
++         STATIC_ASSERT(ELK_UBO_HAS_BLOCK_SURFACE == 1 << 8);
++         array_index = nir_ishl(b, array_index,
++                                nir_ushr_imm(b, surface_index, 8));
++      }
++
+       return nir_vec2(b, nir_iadd(b, surface_index, array_index),
+                          nir_imm_int(b, 0));
+    }
+@@ -1155,6 +1167,48 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    nir_def_rewrite_uses_after(&tex->def, swiz_tex_res);
+ }
+ 
++static bool
++guard_gfx7_null_image(nir_builder *b, nir_intrinsic_instr *intrin,
++                      void *_state)
++{
++   struct apply_pipeline_layout_state *state = _state;
++
++   if (intrin->intrinsic != nir_intrinsic_image_deref_load &&
++       intrin->intrinsic != nir_intrinsic_image_deref_store)
++      return false;
++
++   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   const struct anv_descriptor_set_binding_layout *bind_layout =
++      &state->layout->set[var->data.descriptor_set].layout->binding[var->data.binding];
++
++   if ((bind_layout->data & ANV_DESCRIPTOR_IMAGE_PARAM) == 0)
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *width =
++      build_load_var_deref_descriptor_mem(b, deref,
++                                          ISL_IMAGE_PARAM_SIZE_OFFSET * 4,
++                                          1, 32, state);
++   nir_def *is_bound = nir_ine_imm(b, width, 0);
++
++   if (intrin->intrinsic == nir_intrinsic_image_deref_load) {
++      b->cursor = nir_after_instr(&intrin->instr);
++      nir_def *zero =
++         nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
++      nir_def *value = nir_bcsel(b, is_bound, &intrin->def, zero);
++      nir_def_rewrite_uses_after(&intrin->def, value);
++   } else {
++      nir_push_if(b, is_bound);
++      nir_instr_move(b->cursor, &intrin->instr);
++      b->cursor = nir_after_instr(&intrin->instr);
++      nir_pop_if(b, NULL);
++   }
++
++   return true;
++}
++
+ static bool
+ lower_gfx7_gather_swizzle(nir_builder *b, nir_instr *instr, void *_state)
+ {
+@@ -1378,6 +1432,7 @@ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
+                               enum elk_robustness_flags robust_flags,
++                              bool null_descriptors,
+                               const struct anv_pipeline_layout *layout,
+                               struct anv_pipeline_bind_map *map)
+ {
+@@ -1389,6 +1444,10 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, robust_flags),
+       .ubo_addr_format = anv_nir_ubo_addr_format(pdevice, robust_flags),
+       .lowered_instrs = _mesa_pointer_set_create(mem_ctx),
++      .ubo_block_surfaces =
++         pdevice->info.verx10 == 70 &&
++         pdevice->compiler->scalar_stage[shader->info.stage] &&
++         (robust_flags & ELK_ROBUSTNESS_UBO),
+    };
+ 
+    for (unsigned s = 0; s < layout->num_sets; s++) {
+@@ -1492,8 +1551,13 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       if (binding->dynamic_offset_index >= 0)
+          state.has_dynamic_buffers = true;
+ 
++      const bool has_block_surface =
++         state.ubo_block_surfaces &&
++         (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++          binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
++
+       if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
+-         assert(map->surface_count + array_size <= MAX_BINDING_TABLE_SIZE);
++         assert(map->surface_count + array_size * (1 + has_block_surface) <= MAX_BINDING_TABLE_SIZE);
+          assert(!anv_descriptor_requires_bindless(pdevice, binding, false));
+          state.set[set].surface_offsets[b] = map->surface_count;
+          if (binding->dynamic_offset_index < 0) {
+@@ -1508,6 +1572,14 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                         .plane = p,
+                      };
+                }
++               if (has_block_surface) {
++                  map->surface_to_descriptor[map->surface_count++] =
++                     (struct anv_pipeline_binding) {
++                        .set = set,
++                        .index = binding->descriptor_index + i,
++                        .ubo_block_surface = true,
++                     };
++               }
+             }
+          } else {
+             for (unsigned i = 0; i < binding->array_size; i++) {
+@@ -1519,6 +1591,12 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                         layout->set[set].dynamic_offset_start +
+                         binding->dynamic_offset_index + i,
+                   };
++               if (has_block_surface) {
++                  map->surface_to_descriptor[map->surface_count] =
++                     map->surface_to_descriptor[map->surface_count - 1];
++                  map->surface_to_descriptor[map->surface_count].ubo_block_surface = true;
++                  map->surface_count++;
++               }
+             }
+          }
+          assert(map->surface_count <= MAX_BINDING_TABLE_SIZE);
+@@ -1618,6 +1696,11 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    nir_opt_dce(shader);
+ 
+    if (pdevice->info.verx10 == 70) {
++      if (null_descriptors) {
++         nir_shader_intrinsics_pass(shader, guard_gfx7_null_image,
++                                    nir_metadata_none, &state);
++      }
++
+       nir_shader_clear_pass_flags(shader);
+       nir_shader_instructions_pass(shader, lower_gfx7_gather_swizzle,
+                                    nir_metadata_none, &state);
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 7978d81..cacdac2 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -387,6 +387,9 @@ anv_pipeline_hash_graphics(struct anv_graphics_pipeline *pipeline,
+       }
+    }
+ 
++   const bool null_descriptors = pipeline->base.device->vk.enabled_features.nullDescriptor;
++   _mesa_blake3_update(&ctx, &null_descriptors, sizeof(null_descriptors));
++
+    _mesa_blake3_final(&ctx, blake3_out);
+ }
+ 
+@@ -407,6 +410,9 @@ anv_pipeline_hash_compute(struct anv_compute_pipeline *pipeline,
+    const bool rba = device->vk.enabled_features.robustBufferAccess;
+    _mesa_blake3_update(&ctx, &rba, sizeof(rba));
+ 
++   const bool null_descriptors = device->vk.enabled_features.nullDescriptor;
++   _mesa_blake3_update(&ctx, &null_descriptors, sizeof(null_descriptors));
++
+    const uint8_t afs = device->physical->instance->drirc.performance.assume_full_subgroups;
+    _mesa_blake3_update(&ctx, &afs, sizeof(afs));
+ 
+@@ -506,6 +512,7 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
+    NIR_PASS(_, nir, anv_nir_apply_pipeline_layout,
+               pdevice, stage->key.base.robust_flags,
++              pipeline->device->vk.enabled_features.nullDescriptor,
+               layout, &stage->bind_map);
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index df97031..2e279d2 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1041,6 +1041,9 @@ struct anv_device {
+     struct vk_pipeline_cache *                  default_pipeline_cache;
+     struct vk_pipeline_cache *                  internal_cache;
+ 
++    struct anv_bo *                             null_storage_bo;
++    struct anv_state                            null_storage_surface_state;
++
+     struct {
+        simple_mtx_t                             mutex;
+        VkDescriptorSetLayout                    set_layout;
+@@ -1905,10 +1908,7 @@ struct anv_pipeline_binding {
+    /** For a storage image, whether it requires a lowered surface */
+    uint8_t lowered_storage_surface;
+ 
+-   /** Pad to 64 bits so that there are no holes and we can safely memcmp
+-    * assuming POD zero-initialization.
+-    */
+-   uint8_t pad;
++   uint8_t ubo_block_surface;
+ };
+ 
+ struct anv_push_range {
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index de91f59..013c7b4 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -251,6 +251,37 @@ add_surface_reloc(struct anv_cmd_buffer *cmd_buffer,
+       anv_batch_set_error(&cmd_buffer->batch, result);
+ }
+ 
++static struct anv_state
++ubo_block_surface_state(struct anv_cmd_buffer *cmd_buffer,
++                        struct anv_address address, uint32_t range)
++{
++   struct anv_state state =
++      anv_state_stream_alloc(&cmd_buffer->surface_state_stream, 64, 64);
++
++   anv_fill_buffer_surface_state(cmd_buffer->device, state,
++                                 ISL_FORMAT_R32G32B32A32_FLOAT,
++                                 ISL_SWIZZLE_IDENTITY,
++                                 ISL_SURF_USAGE_CONSTANT_BUFFER_BIT,
++                                 address, range, 16);
++   add_surface_reloc(cmd_buffer, state, address);
++
++   return state;
++}
++
++static struct anv_state
++null_storage_surface_state(struct anv_cmd_buffer *cmd_buffer)
++{
++   struct anv_device *device = cmd_buffer->device;
++
++#if GFX_VERx10 == 70
++   add_surface_reloc(cmd_buffer, device->null_storage_surface_state,
++                     (struct anv_address) { .bo = device->null_storage_bo });
++   return device->null_storage_surface_state;
++#else
++   return device->null_surface_state;
++#endif
++}
++
+ static void
+ add_surface_state_relocs(struct anv_cmd_buffer *cmd_buffer,
+                          struct anv_surface_state state)
+@@ -2320,14 +2351,19 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                if (surface_state.offset && need_client_mem_relocs)
+                   add_surface_state_relocs(cmd_buffer, sstate);
+             } else {
+-               surface_state = cmd_buffer->device->null_surface_state;
++               surface_state = null_storage_surface_state(cmd_buffer);
+             }
+             break;
+          }
+ 
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+-            if (desc->set_buffer_view) {
++            if (desc->set_buffer_view && binding->ubo_block_surface) {
++               surface_state =
++                  ubo_block_surface_state(cmd_buffer,
++                                          desc->set_buffer_view->address,
++                                          desc->set_buffer_view->range);
++            } else if (desc->set_buffer_view) {
+                surface_state = desc->set_buffer_view->surface_state;
+                assert(surface_state.alloc_size);
+                if (need_client_mem_relocs) {
+@@ -2371,6 +2407,12 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                struct anv_address address =
+                   anv_address_add(desc->buffer->address, offset);
+ 
++               if (binding->ubo_block_surface) {
++                  surface_state =
++                     ubo_block_surface_state(cmd_buffer, address, range);
++                  break;
++               }
++
+                surface_state =
+                   anv_state_stream_alloc(&cmd_buffer->surface_state_stream, 64, 64);
+                enum isl_format format =
+@@ -2404,7 +2446,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                                     desc->buffer_view->address);
+                }
+             } else {
+-               surface_state = cmd_buffer->device->null_surface_state;
++               surface_state = null_storage_surface_state(cmd_buffer);
+             }
+             break;
+ 
+-- 
+2.56.1
+

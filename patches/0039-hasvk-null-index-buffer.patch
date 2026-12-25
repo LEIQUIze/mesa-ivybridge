@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:14:50 +0000
+Subject: [PATCH] ivb-0039
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index a1a0945..87e4141 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -196,10 +196,10 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+       }
+    }
+ 
+-   if (cmd_buffer->state.gfx.index_buffer &&
+-       ((cmd_buffer->state.gfx.dirty & (ANV_CMD_DIRTY_PIPELINE |
+-                                        ANV_CMD_DIRTY_INDEX_BUFFER)) ||
+-        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))) {
++   if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_INDEX_BUFFER) ||
++       (cmd_buffer->state.gfx.index_buffer &&
++        ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_PIPELINE) ||
++         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)))) {
+       struct anv_buffer *buffer = cmd_buffer->state.gfx.index_buffer;
+       uint32_t offset = cmd_buffer->state.gfx.index_offset;
+ 
+@@ -224,6 +224,13 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+             ib.BufferEndingAddress   =
+                anv_address_add(buffer->address,
+                                offset + cmd_buffer->state.gfx.index_size - 1);
++         } else {
++            const struct anv_address zeros = {
++               .bo = cmd_buffer->device->workaround_bo,
++               .offset = 1024,
++            };
++            ib.BufferStartingAddress = zeros;
++            ib.BufferEndingAddress = anv_address_add(zeros, 3);
+          }
+       }
+    }
+-- 
+2.56.1
+

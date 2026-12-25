@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:04:08 +0000
+Subject: [PATCH] ivb-0007
+
+Generated-by: LLM
+---
+ src/mesa/state_tracker/st_extensions.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index c82ee74..7d21f96 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1457,9 +1457,9 @@ void st_init_extensions(struct pipe_screen *screen,
+                                      PIPE_BIND_SAMPLER_VIEW);
+ 
+       consts->MaxIntegerSamples =
+-         get_max_samples_for_formats(screen, ARRAY_SIZE(int_formats),
+-                                     int_formats, consts->MaxSamples,
+-                                     PIPE_BIND_SAMPLER_VIEW);
++         MAX2(get_max_samples_for_formats(screen, ARRAY_SIZE(int_formats),
++                                          int_formats, consts->MaxSamples,
++                                          PIPE_BIND_SAMPLER_VIEW), 1);
+ 
+       /* ARB_framebuffer_no_attachments, assume max no. of samples 32 */
+       consts->MaxFramebufferSamples =
+-- 
+2.56.1
+

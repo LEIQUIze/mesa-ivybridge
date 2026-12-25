@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:22:50 +0000
+Subject: [PATCH] ivb-0038
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_descriptor_set.c   | 32 +++++++--
+ .../anv_nir_apply_pipeline_layout.c           | 72 +++++++++++++++----
+ src/intel/vulkan_hasvk/anv_private.h          |  3 +
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      | 16 +++++
+ src/intel/vulkan_hasvk/genX_state.c           |  9 +++
+ 5 files changed, 116 insertions(+), 16 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index 5ddbc7b..c9734c9 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -1345,6 +1345,28 @@ anv_surface_state_to_handle(struct anv_state state)
+    return offset << 6;
+ }
+ 
++static struct isl_swizzle
++shader_swizzle_for_view(const struct intel_device_info *devinfo,
++                        const struct isl_view *view)
++{
++   if (devinfo->verx10 != 70 || !isl_format_has_int_channel(view->format))
++      return view->swizzle;
++
++   const struct isl_format_layout *fmtl = isl_format_get_layout(view->format);
++   const struct isl_swizzle present = {
++      .r = fmtl->channels.r.bits ? ISL_CHANNEL_SELECT_RED :
++                                   ISL_CHANNEL_SELECT_ZERO,
++      .g = fmtl->channels.g.bits ? ISL_CHANNEL_SELECT_GREEN :
++                                   ISL_CHANNEL_SELECT_ZERO,
++      .b = fmtl->channels.b.bits ? ISL_CHANNEL_SELECT_BLUE :
++                                   ISL_CHANNEL_SELECT_ZERO,
++      .a = fmtl->channels.a.bits ? ISL_CHANNEL_SELECT_ALPHA :
++                                   ISL_CHANNEL_SELECT_ONE,
++   };
++
++   return isl_swizzle_compose(view->swizzle, present);
++}
++
+ void
+ anv_descriptor_set_write_image_view(struct anv_device *device,
+                                     struct anv_descriptor_set *set,
+@@ -1472,12 +1494,14 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
+       memset(desc_data, 0, sizeof(desc_data));
+ 
+       for (unsigned p = 0; p < image_view->n_planes; p++) {
++         const struct isl_swizzle swizzle =
++            shader_swizzle_for_view(device->info, &image_view->planes[p].isl);
+          desc_data[p] = (struct anv_texture_swizzle_descriptor) {
+             .swizzle = {
+-               (uint8_t)image_view->planes[p].isl.swizzle.r,
+-               (uint8_t)image_view->planes[p].isl.swizzle.g,
+-               (uint8_t)image_view->planes[p].isl.swizzle.b,
+-               (uint8_t)image_view->planes[p].isl.swizzle.a,
++               (uint8_t)swizzle.r,
++               (uint8_t)swizzle.g,
++               (uint8_t)swizzle.b,
++               (uint8_t)swizzle.a,
+             },
+             .ms_base_layer = image_view->image->vk.samples > 1 ?
+                              image_view->vk.base_array_layer : 0,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index ff14f85..d91dcec 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -58,6 +58,8 @@ struct apply_pipeline_layout_state {
+       uint8_t *use_count;
+       uint8_t *surface_offsets;
+       uint8_t *sampler_offsets;
++      uint8_t *integer_cube_sampler_offsets;
++      bool *uses_integer_cube_sampler;
+    } set[MAX_SETS];
+ };
+ 
+@@ -114,6 +116,19 @@ add_tex_src_binding(struct apply_pipeline_layout_state *state,
+    add_deref_src_binding(state, tex->src[deref_src_idx].src);
+ }
+ 
++static bool
++tex_needs_integer_cube_sampler(const struct apply_pipeline_layout_state *state,
++                               const nir_tex_instr *tex)
++{
++   const nir_alu_type base_type = nir_alu_type_get_base_type(tex->dest_type);
++
++   return state->pdevice->info.verx10 == 70 &&
++          tex->op != nir_texop_tg4 &&
++          tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
++          (base_type == nir_type_int || base_type == nir_type_uint) &&
++          nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) >= 0;
++}
++
+ static bool
+ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+ {
+@@ -160,6 +175,14 @@ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       add_tex_src_binding(state, tex, nir_tex_src_texture_deref);
+       add_tex_src_binding(state, tex, nir_tex_src_sampler_deref);
++
++      if (tex_needs_integer_cube_sampler(state, tex)) {
++         const int idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++         const nir_variable *var =
++            nir_deref_instr_get_variable(nir_src_as_deref(tex->src[idx].src));
++         state->set[var->data.descriptor_set]
++            .uses_integer_cube_sampler[var->data.binding] = true;
++      }
+       break;
+    }
+    default:
+@@ -1001,7 +1024,9 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex,
+       binding_offset = state->set[set].surface_offsets[binding];
+    } else {
+       assert(deref_src_type == nir_tex_src_sampler_deref);
+-      binding_offset = state->set[set].sampler_offsets[binding];
++      binding_offset = tex_needs_integer_cube_sampler(state, tex) ?
++                       state->set[set].integer_cube_sampler_offsets[binding] :
++                       state->set[set].sampler_offsets[binding];
+    }
+ 
+    nir_tex_src_type offset_src_type;
+@@ -1597,6 +1622,27 @@ anv_nir_lower_storage_image_loads(nir_shader *shader,
+                                      &only_formatless_loads);
+ }
+ 
++static void
++add_binding_samplers(struct anv_pipeline_bind_map *map,
++                     const struct anv_descriptor_set_binding_layout *binding,
++                     uint8_t set, bool integer_cube)
++{
++   struct anv_sampler **samplers = binding->immutable_samplers;
++
++   for (unsigned i = 0; i < binding->array_size; i++) {
++      const uint8_t planes = samplers ? samplers[i]->n_planes : 1;
++      for (uint8_t p = 0; p < planes; p++) {
++         map->sampler_to_descriptor[map->sampler_count++] =
++            (struct anv_pipeline_binding) {
++               .set = set,
++               .index = binding->descriptor_index + i,
++               .plane = p,
++               .integer_cube_sampler = integer_cube,
++            };
++      }
++   }
++}
++
+ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
+@@ -1624,6 +1670,10 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       state.set[s].use_count = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].surface_offsets = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].sampler_offsets = rzalloc_array(mem_ctx, uint8_t, count);
++      state.set[s].integer_cube_sampler_offsets =
++         rzalloc_array(mem_ctx, uint8_t, count);
++      state.set[s].uses_integer_cube_sampler =
++         rzalloc_array(mem_ctx, bool, count);
+    }
+ 
+    nir_shader_instructions_pass(shader, get_used_bindings,
+@@ -1785,17 +1835,15 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+             state.set[set].sampler_offsets[b] = BINDLESS_OFFSET;
+          } else {
+             state.set[set].sampler_offsets[b] = map->sampler_count;
+-            struct anv_sampler **samplers = binding->immutable_samplers;
+-            for (unsigned i = 0; i < binding->array_size; i++) {
+-               uint8_t planes = samplers ? samplers[i]->n_planes : 1;
+-               for (uint8_t p = 0; p < planes; p++) {
+-                  map->sampler_to_descriptor[map->sampler_count++] =
+-                     (struct anv_pipeline_binding) {
+-                        .set = set,
+-                        .index = binding->descriptor_index + i,
+-                        .plane = p,
+-                     };
+-               }
++            add_binding_samplers(map, binding, set, false);
++
++            state.set[set].integer_cube_sampler_offsets[b] =
++               state.set[set].sampler_offsets[b];
++            if (state.set[set].uses_integer_cube_sampler[b] &&
++                map->sampler_count + array_size <= MAX_SAMPLER_TABLE_SIZE) {
++               state.set[set].integer_cube_sampler_offsets[b] =
++                  map->sampler_count;
++               add_binding_samplers(map, binding, set, true);
+             }
+          }
+       }
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 92a4972..ecb9c7d 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1922,6 +1922,8 @@ struct anv_pipeline_binding {
+    uint8_t typed_storage_read;
+ 
+    uint8_t ubo_block_surface;
++
++   uint8_t integer_cube_sampler;
+ };
+ 
+ struct anv_push_range {
+@@ -3630,6 +3632,7 @@ struct anv_sampler {
+    struct vk_object_base        base;
+ 
+    uint32_t                     state[3][4];
++   uint32_t                     integer_cube_state[3][4];
+    uint32_t                     n_planes;
+    struct vk_ycbcr_conversion  *conversion;
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 1f3d675..e3b3803 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -1996,16 +1996,19 @@ cmd_buffer_barrier(struct anv_cmd_buffer *cmd_buffer,
+     */
+    VkAccessFlags2 src_flags = 0;
+    VkAccessFlags2 dst_flags = 0;
++   VkPipelineStageFlags2 src_stages = 0;
+ 
+    for (uint32_t d = 0; d < n_dep_infos; d++) {
+       const VkDependencyInfo *dep_info = &dep_infos[d];
+ 
+       for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
++         src_stages |= dep_info->pMemoryBarriers[i].srcStageMask;
+          src_flags |= dep_info->pMemoryBarriers[i].srcAccessMask;
+          dst_flags |= dep_info->pMemoryBarriers[i].dstAccessMask;
+       }
+ 
+       for (uint32_t i = 0; i < dep_info->bufferMemoryBarrierCount; i++) {
++         src_stages |= dep_info->pBufferMemoryBarriers[i].srcStageMask;
+          src_flags |= dep_info->pBufferMemoryBarriers[i].srcAccessMask;
+          dst_flags |= dep_info->pBufferMemoryBarriers[i].dstAccessMask;
+       }
+@@ -2014,6 +2017,7 @@ cmd_buffer_barrier(struct anv_cmd_buffer *cmd_buffer,
+          const VkImageMemoryBarrier2 *img_barrier =
+             &dep_info->pImageMemoryBarriers[i];
+ 
++         src_stages |= img_barrier->srcStageMask;
+          src_flags |= img_barrier->srcAccessMask;
+          dst_flags |= img_barrier->dstAccessMask;
+ 
+@@ -2085,6 +2089,16 @@ cmd_buffer_barrier(struct anv_cmd_buffer *cmd_buffer,
+       anv_pipe_flush_bits_for_access_flags(cmd_buffer->device, src_flags) |
+       anv_pipe_invalidate_bits_for_access_flags(cmd_buffer->device, dst_flags);
+ 
++   if (GFX_VERx10 == 70 &&
++       (vk_expand_src_stage_flags2(src_stages) &
++        (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT))) {
++      bits |= ANV_PIPE_CS_STALL_BIT;
++      if (cmd_buffer->device->vk.enabled_features.vulkanMemoryModelDeviceScope)
++         bits |= ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
++                 ANV_PIPE_DATA_CACHE_FLUSH_BIT;
++   }
++
+    anv_add_pending_pipe_bits(cmd_buffer, bits, reason);
+ }
+ 
+@@ -2512,6 +2526,8 @@ emit_samplers(struct anv_cmd_buffer *cmd_buffer,
+          continue;
+ 
+       memcpy(state->map + (s * 16),
++             binding->integer_cube_sampler ?
++             sampler->integer_cube_state[binding->plane] :
+              sampler->state[binding->plane], sizeof(sampler->state[0]));
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_state.c b/src/intel/vulkan_hasvk/genX_state.c
+index 0f3fb3c..7f71582 100644
+--- a/src/intel/vulkan_hasvk/genX_state.c
++++ b/src/intel/vulkan_hasvk/genX_state.c
+@@ -574,6 +574,15 @@ VkResult genX(CreateSampler)(
+ 
+       GENX(SAMPLER_STATE_pack)(NULL, sampler->state[p], &sampler_state);
+ 
++#if GFX_VERx10 == 70
++      sampler_state.CubeSurfaceControlMode = PROGRAMMED;
++      sampler_state.TCXAddressControlMode = TCM_CLAMP;
++      sampler_state.TCYAddressControlMode = TCM_CLAMP;
++      sampler_state.TCZAddressControlMode = TCM_CLAMP;
++      GENX(SAMPLER_STATE_pack)(NULL, sampler->integer_cube_state[p],
++                               &sampler_state);
++#endif
++
+       if (sampler->bindless_state.map) {
+          memcpy(sampler->bindless_state.map + p * 32,
+                 sampler->state[p], GENX(SAMPLER_STATE_length) * 4);
+-- 
+2.56.1
+

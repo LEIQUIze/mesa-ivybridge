@@ -1,0 +1,25 @@
+version = 1
+
+# The patches carry pieces of Mesa's files, all under the MIT licence, and our changes under the same one.
+[[annotations]]
+path = "patches/*.patch"
+SPDX-FileCopyrightText = [
+  "2006-2024 Intel Corporation",
+  "2007-2008 VMware, Inc.",
+  "The other authors of Mesa",
+  "2026 LEIQUIze",
+]
+SPDX-License-Identifier = "MIT"
+
+# Files that cannot carry a header of their own
+[[annotations]]
+path = [
+  "*.md",
+  "docs/**.md",
+  "patches/series",
+  ".gitignore",
+  ".github/**",
+  "sbom.spdx.json",
+]
+SPDX-FileCopyrightText = "2026 LEIQUIze"
+SPDX-License-Identifier = "GPL-3.0-or-later"

@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:49:08 +0000
+Subject: [PATCH] ivb-0035
+
+Generated-by: LLM
+---
+ .../anv_nir_apply_pipeline_layout.c           | 19 ++++++++++++++++---
+ src/intel/vulkan_hasvk/anv_private.h          |  3 +++
+ 2 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 5d41513..ff14f85 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1523,13 +1523,22 @@ lower_global_to_flat(nir_builder *b, nir_intrinsic_instr *intrin, void *_state)
+ 
+ static bool
+ lower_image_to_tex(nir_builder *b, nir_intrinsic_instr *intrin,
+-                   UNUSED void *data)
++                   void *data)
+ {
++   const bool *only_formatless_loads = data;
++
+    if (intrin->intrinsic != nir_intrinsic_image_deref_load &&
+        intrin->intrinsic != nir_intrinsic_image_deref_size)
+       return false;
+ 
+    const bool is_size = intrin->intrinsic == nir_intrinsic_image_deref_size;
++
++   if (*only_formatless_loads) {
++      const nir_variable *var = nir_intrinsic_get_var(intrin, 0);
++      if (is_size || var->data.image.format != PIPE_FORMAT_NONE)
++         return false;
++   }
++
+    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intrin);
+    const bool is_cube = dim == GLSL_SAMPLER_DIM_CUBE;
+    const bool is_buffer = dim == GLSL_SAMPLER_DIM_BUF;
+@@ -1577,11 +1586,15 @@ bool
+ anv_nir_lower_storage_image_loads(nir_shader *shader,
+                                   const struct anv_physical_device *pdevice)
+ {
+-   if (!anv_stage_samples_storage_images(pdevice, shader->info.stage))
++   if (pdevice->info.verx10 != 70)
+       return false;
+ 
++   bool only_formatless_loads =
++      !anv_stage_samples_storage_images(pdevice, shader->info.stage);
++
+    return nir_shader_intrinsics_pass(shader, lower_image_to_tex,
+-                                     nir_metadata_control_flow, NULL);
++                                     nir_metadata_control_flow,
++                                     &only_formatless_loads);
+ }
+ 
+ bool
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index a342ccb..92a4972 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -2231,6 +2231,9 @@ anv_pipe_invalidate_bits_for_access_flags(struct anv_device *device,
+          pipe_bits |= ANV_PIPE_TILE_CACHE_FLUSH_BIT;
+          break;
+       case VK_ACCESS_2_SHADER_STORAGE_READ_BIT:
++         if (device->info->verx10 == 70)
++            pipe_bits |= ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT;
++         break;
+       default:
+          break; /* Nothing to do */
+       }
+-- 
+2.56.1
+

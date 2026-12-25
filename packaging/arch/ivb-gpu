@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 LEIQUIze
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ivb-gpu: a tool for diagnosis. In daily use it is not needed: the patched driver is already the system's (see: ivb-driver status).
+#
+#   ivb-gpu program [arguments]              runs ONE program with the patched driver, even when the system uses the original
+#   ivb-gpu --original program [arguments]   runs ONE program with the official Mesa
+#   ivb-gpu --versions [--original]          which versions of OpenGL, OpenGL ES and Vulkan the driver gives, by creating real contexts
+#   IVB_MESA=/folder ivb-gpu ...             uses a Mesa built elsewhere (the folder that has lib/ in it), to try a new correction
+D=/usr/lib/mesa-ivybridge; L=$D:/usr/lib32/mesa-ivybridge
+if [ -n "${IVB_MESA:-}" ]; then
+  ls "$IVB_MESA"/lib/libgallium-*.so > /dev/null 2>&1 || { echo "ivb-gpu: there is no Mesa in $IVB_MESA/lib" >&2; exit 1; }
+  L=$IVB_MESA/lib; export GBM_BACKENDS_PATH=$IVB_MESA/lib/gbm LIBGL_DRIVERS_PATH=$IVB_MESA/lib/dri; j=$(ls "$IVB_MESA"/share/vulkan/icd.d/intel_hasvk_icd*.json 2>/dev/null | head -1); [ -n "$j" ] && export VK_DRIVER_FILES=$j
+fi
+[ "${1:-}" = --versions ] && { shift; [ "${1:-}" = --original ] && L=/usr/lib:/usr/lib32; set -- "$D/bin/versions"; }
+[ "${1:-}" = --original ] && { shift; L=/usr/lib:/usr/lib32; }
+[ $# -gt 0 ] || { sed -n '4,9s/^# \{0,1\}//p' "$0"; exit 2; }
+export LD_LIBRARY_PATH=$L${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+exec "$@"

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 LEIQUIze
+# SPDX-License-Identifier: GPL-3.0-or-later
+post_install() {
+  # checks the chip and draws with the new driver before switching to it
+  if ivb-driver apply; then echo "The patched driver passed its test and is now the system's. Log out and in again. To check: ivb-driver status"
+  else echo "The system keeps the official driver. The package can be removed, or tried again with: sudo ivb-driver patched"; fi
+  echo "To go back from a terminal: sudo ivb-driver original   (or ivb.driver=original on the kernel command line, in the GRUB menu)"
+}
+post_upgrade() { ivb-driver apply || echo "The system went back to the official driver: see the message above"; }
+pre_remove() { ivb-driver undo; }

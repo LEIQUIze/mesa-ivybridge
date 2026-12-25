@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:39:41 +0000
+Subject: [PATCH] ivb-0015
+
+Generated-by: LLM
+---
+ src/compiler/nir/nir_opt_loop_unroll.c      | 10 +++--
+ src/gallium/drivers/crocus/crocus_program.c |  2 +
+ src/intel/compiler/elk/elk_fs.cpp           | 48 ++++++++++++++++++++-
+ src/intel/compiler/elk/elk_nir.c            | 33 ++++++++++++++
+ src/intel/compiler/elk/elk_shader.h         |  2 +-
+ src/intel/vulkan_hasvk/anv_allocator.c      |  2 +
+ 6 files changed, 92 insertions(+), 5 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
+index 9b259b5..3a5505a 100644
+--- a/src/compiler/nir/nir_opt_loop_unroll.c
++++ b/src/compiler/nir/nir_opt_loop_unroll.c
+@@ -35,6 +35,8 @@
+  */
+ #define LOOP_UNROLL_LIMIT 26
+ 
++#define FORCED_UNROLL_LIMIT 4096
++
+ /* Prepare this loop for unrolling by first converting to lcssa and then
+  * converting the phis from the top level of the loop body to regs.
+  * Partially converting out of SSA allows us to unroll the loop without having
+@@ -918,12 +920,14 @@ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
+    unsigned trip_count =
+       li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
+ 
+-   if (li->force_unroll && !li->guessed_trip_count && trip_count <= max_iter)
+-      return true;
+-
+    unsigned cost_limit = max_iter * LOOP_UNROLL_LIMIT;
+    unsigned cost = li->instr_cost * trip_count;
+ 
++   if (li->force_unroll && !li->guessed_trip_count && trip_count <= max_iter &&
++       (shader->options->force_indirect_unrolling_sampler ||
++        cost <= FORCED_UNROLL_LIMIT))
++      return true;
++
+    if (cost <= cost_limit && trip_count <= max_iter)
+       return true;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index e60a838..a029acf 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -2731,6 +2731,8 @@ crocus_get_scratch_space(struct crocus_context *ice,
+    struct crocus_bufmgr *bufmgr = screen->bufmgr;
+    const struct intel_device_info *devinfo = &screen->devinfo;
+ 
++   per_thread_scratch = util_next_power_of_two(per_thread_scratch);
++
+    unsigned encoded_size = ffs(per_thread_scratch) - 11;
+    assert(encoded_size < (1 << 16));
+ 
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index cbf7be8..2cbbc8a 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -28,6 +28,7 @@
+ #include "util/u_math.h"
+ 
+ #include <memory>
++#include <vector>
+ 
+ using namespace elk;
+ 
+@@ -5768,6 +5769,39 @@ restore_instruction_order(struct elk_cfg_t *cfg, elk_fs_inst **inst_arr)
+    assert(ip == num_insts);
+ }
+ 
++static bool
++elk_fs_jumps_fit_in_16_bits(const elk_cfg_t *cfg)
++{
++   const int max_distance = 14000;
++   std::vector<int> starts;
++   int first_halt = -1;
++   int ip = 0;
++
++   foreach_block_and_inst(block, elk_fs_inst, inst, cfg) {
++      switch (inst->opcode) {
++      case ELK_OPCODE_IF:
++      case ELK_OPCODE_DO:
++         starts.push_back(ip);
++         break;
++      case ELK_OPCODE_ENDIF:
++      case ELK_OPCODE_WHILE:
++         if (starts.empty() || ip - starts.back() > max_distance)
++            return false;
++         starts.pop_back();
++         break;
++      case ELK_OPCODE_HALT:
++         if (first_halt < 0)
++            first_halt = ip;
++         break;
++      default:
++         break;
++      }
++      ip++;
++   }
++
++   return first_halt < 0 || ip - first_halt <= max_distance;
++}
++
+ void
+ elk_fs_visitor::allocate_registers(bool allow_spilling)
+ {
+@@ -5895,6 +5929,11 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+ 
+    schedule_instructions_post_ra();
+ 
++   if (devinfo->ver < 8 && !elk_fs_jumps_fit_in_16_bits(cfg)) {
++      fail("Jump distance exceeds the 16-bit hardware field");
++      return;
++   }
++
+    if (last_scratch > 0) {
+       ASSERTED unsigned max_scratch_size = 2 * 1024 * 1024;
+ 
+@@ -5918,8 +5957,13 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+              * field documentation, platforms prior to Haswell measure scratch
+              * size linearly with a range of [1kB, 12kB] and 1kB granularity.
+              */
++            if (align(last_scratch, 1024) > 12 * 1024) {
++               fail("Compute scratch space exceeds the hardware limit");
++               return;
++            }
++
+             prog_data->total_scratch = align(last_scratch, 1024);
+-            max_scratch_size = 12 * 1024;
++            max_scratch_size = 12 * 1024 + 1;
+          }
+       }
+ 
+@@ -6988,6 +7032,8 @@ elk_compile_cs(const struct elk_compiler *compiler,
+                                 "SIMD%u shader failed to compile: %s\n",
+                                 dispatch_width, v[simd]->fail_msg);
+          }
++         if (first < 0)
++            break;
+       }
+    }
+ 
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 8266443..caa52a5 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -959,6 +959,29 @@ lower_txd_cb(const nir_tex_instr *tex, const void *data)
+    return false;
+ }
+ 
++static bool
++elk_nir_temps_fit_in_scratch(const struct elk_compiler *compiler,
++                             nir_shader *nir)
++{
++   if (compiler->devinfo->verx10 != 70 ||
++       !compiler->scalar_stage[nir->info.stage])
++      return true;
++
++   const unsigned max_bytes_per_channel =
++      mesa_shader_stage_is_compute(nir->info.stage) ? 512 : 4096;
++   unsigned total = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_function_temp_variable(var, impl) {
++         unsigned size, alignment;
++         glsl_get_natural_size_align_bytes(var->type, &size, &alignment);
++         total = align(total, alignment) + size;
++      }
++   }
++
++   return total <= max_bytes_per_channel;
++}
++
+ /* Does some simple lowering and runs the standard suite of optimizations
+  *
+  * This is intended to be called more-or-less directly after you get the
+@@ -1092,6 +1115,9 @@ elk_preprocess_nir(const struct elk_compiler *compiler, nir_shader *nir,
+    if (is_scalar && !(indirect_mask & nir_var_function_temp))
+       OPT(nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, 16);
+ 
++   if (!elk_nir_temps_fit_in_scratch(compiler, nir))
++      OPT(nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
++
+    /* Lower array derefs of vectors for SSBO and UBO loads.  For both UBOs and
+     * SSBOs, our back-end is capable of loading an entire vec4 at a time and
+     * we would like to take advantage of that whenever possible regardless of
+@@ -1194,6 +1220,13 @@ elk_nir_link_shaders(const struct elk_compiler *compiler,
+                   elk_nir_no_indirect_mask(compiler, consumer->info.stage),
+                   UINT32_MAX);
+ 
++      if (!elk_nir_temps_fit_in_scratch(compiler, producer))
++         NIR_PASS(_, producer, nir_lower_indirect_derefs_to_if_else_trees,
++                  nir_var_function_temp, UINT32_MAX);
++      if (!elk_nir_temps_fit_in_scratch(compiler, consumer))
++         NIR_PASS(_, consumer, nir_lower_indirect_derefs_to_if_else_trees,
++                  nir_var_function_temp, UINT32_MAX);
++
+       elk_nir_optimize(producer, p_is_scalar, devinfo);
+       elk_nir_optimize(consumer, c_is_scalar, devinfo);
+    }
+diff --git a/src/intel/compiler/elk/elk_shader.h b/src/intel/compiler/elk/elk_shader.h
+index b4e88f7..4aae3ef 100644
+--- a/src/intel/compiler/elk/elk_shader.h
++++ b/src/intel/compiler/elk/elk_shader.h
+@@ -147,7 +147,7 @@ elk_nir_no_indirect_mask(const struct elk_compiler *compiler,
+     * indirects as scratch all the time, we may easily exceed this limit
+     * without having any fallback.
+     */
+-   if (is_scalar && devinfo->verx10 <= 70)
++   if (is_scalar && devinfo->verx10 < 70)
+       indirect_mask |= nir_var_function_temp;
+ 
+    return indirect_mask;
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index 9666cde..b76459d 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -1430,6 +1430,8 @@ anv_scratch_pool_alloc(struct anv_device *device, struct anv_scratch_pool *pool,
+    if (per_thread_scratch == 0)
+       return NULL;
+ 
++   per_thread_scratch = util_next_power_of_two(per_thread_scratch);
++
+    unsigned scratch_size_log2 = ffs(per_thread_scratch / 2048);
+    assert(scratch_size_log2 < 16);
+ 
+-- 
+2.56.1
+

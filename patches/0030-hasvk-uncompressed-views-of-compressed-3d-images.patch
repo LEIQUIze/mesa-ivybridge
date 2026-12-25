@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:08:58 +0000
+Subject: [PATCH] ivb-0030
+
+Generated-by: LLM
+---
+ src/intel/isl/isl.c                | 40 ++++++++++++++++++++++++++++--
+ src/intel/vulkan_hasvk/anv_image.c | 21 ++++++++++------
+ 2 files changed, 52 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/isl/isl.c b/src/intel/isl/isl.c
+index 287b0bf..2e3ca51 100644
+--- a/src/intel/isl/isl.c
++++ b/src/intel/isl/isl.c
+@@ -5471,8 +5471,44 @@ isl_surf_get_uncompressed_surf(const struct isl_device *dev,
+           * the QPitch may be anything but the HW requires it to be properly
+           * aligned.
+           */
+-         if (ISL_GFX_VER(dev) < 9)
+-            return false;
++         if (ISL_GFX_VER(dev) < 9) {
++            if (ISL_GFX_VER(dev) != 7 || surf->dim != ISL_SURF_DIM_3D)
++               return false;
++
++            struct isl_surf elements;
++            const bool ok =
++               isl_surf_init(dev, &elements,
++                             .dim = ISL_SURF_DIM_3D,
++                             .format = view_format,
++                             .width = view_width_el,
++                             .height = view_height_el,
++                             .depth = surf->logical_level0_px.depth,
++                             .levels = 1,
++                             .array_len = 1,
++                             .samples = 1,
++                             .row_pitch_B = surf->row_pitch_B,
++                             .usage = surf->usage |
++                                      ISL_SURF_USAGE_DISABLE_AUX_BIT,
++                             .tiling_flags = (1u << surf->tiling));
++            if (!ok)
++               return false;
++
++            const uint32_t last_slice = surf->logical_level0_px.depth - 1;
++            uint32_t x[2], y[2], z[2], a[2];
++            isl_surf_get_image_offset_el(surf, 0, 0, last_slice,
++                                         &x[0], &y[0], &z[0], &a[0]);
++            isl_surf_get_image_offset_el(&elements, 0, 0, last_slice,
++                                         &x[1], &y[1], &z[1], &a[1]);
++            if (x[0] != x[1] || y[0] != y[1] || z[0] != z[1] || a[0] != a[1])
++               return false;
++
++            *ucompr_surf = elements;
++            *ucompr_view = *view;
++            *offset_B = 0;
++            *x_offset_el = 0;
++            *y_offset_el = 0;
++            return true;
++         }
+ 
+          *ucompr_surf = *surf;
+          ucompr_surf->levels = 1;
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 7f75618..bfc9979 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2330,13 +2330,20 @@ anv_image_fill_surface_state(struct anv_device *device,
+           */
+          assert(surface->isl.samples == 1);
+          assert(view.levels == 1);
+-         assert(view.array_len == 1);
+-
+-         ASSERTED bool ok =
+-            isl_surf_get_uncompressed_surf(&device->isl_dev, isl_surf, &view,
+-                                           &tmp_surf, &view,
+-                                           &offset_B, &tile_x_sa, &tile_y_sa);
+-         assert(ok);
++         assert(view.array_len == 1 || isl_surf->dim == ISL_SURF_DIM_3D);
++
++         if (!isl_surf_get_uncompressed_surf(&device->isl_dev, isl_surf, &view,
++                                             &tmp_surf, &view,
++                                             &offset_B, &tile_x_sa,
++                                             &tile_y_sa)) {
++            isl_null_fill_state(&device->isl_dev, state_inout->state.map,
++                                .size = isl_extent3d(1, 1, 1),
++                                .sampled = true);
++            state_inout->address = ANV_NULL_ADDRESS;
++            state_inout->aux_address = ANV_NULL_ADDRESS;
++            state_inout->clear_address = ANV_NULL_ADDRESS;
++            return;
++         }
+          isl_surf = &tmp_surf;
+ 
+          if (device->info->ver <= 8) {
+-- 
+2.56.1
+

@@ -1,0 +1,30 @@
+# Builds the Arch Linux packages from nothing, in a container. Slow, so it runs only when the patches or the recipe change, or by hand.
+name: package
+on:
+  push:
+    branches: [main]
+    paths: ["patches/**", "packaging/**", ".github/workflows/package.yml"]
+  pull_request:
+    paths: ["patches/**", "packaging/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          printf '[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          pacman -Syu --noconfirm > /dev/null
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
+          chown -R builder .
+          cd packaging/arch
+          sudo -u builder makepkg --syncdeps --noconfirm --skippgpcheck
+          sha256sum -- *.pkg.tar.zst

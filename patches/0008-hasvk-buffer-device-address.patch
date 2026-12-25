@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:04:08 +0000
+Subject: [PATCH] ivb-0008
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_allocator.c        |  4 +-
+ src/intel/vulkan_hasvk/anv_batch_chain.c      | 12 +++
+ src/intel/vulkan_hasvk/anv_device.c           | 51 ++++++++++--
+ src/intel/vulkan_hasvk/anv_nir.h              |  7 ++
+ .../anv_nir_apply_pipeline_layout.c           | 81 +++++++++++++++++++
+ src/intel/vulkan_hasvk/anv_pipeline.c         |  4 +-
+ src/intel/vulkan_hasvk/anv_private.h          | 11 ++-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  4 +
+ 8 files changed, 163 insertions(+), 11 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index f2496e0..9666cde 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -1529,7 +1529,9 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+    if (!(alloc_flags & ANV_BO_ALLOC_IMPLICIT_SYNC))
+       bo_flags |= EXEC_OBJECT_ASYNC;
+ 
+-   if (pdevice->use_softpin)
++   if (pdevice->use_softpin ||
++       (pdevice->has_flat_buffer_access &&
++        (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)))
+       bo_flags |= EXEC_OBJECT_PINNED;
+ 
+    return bo_flags;
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 9cc674a..966c8cb 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -1793,6 +1793,18 @@ setup_execbuf_for_cmd_buffers(struct anv_execbuf *execbuf,
+        * softpin.
+        */
+       assert(num_cmd_buffers == 1);
++
++      if (device->physical->has_flat_buffer_access) {
++         list_for_each_entry(struct anv_device_memory, mem,
++                             &device->memory_objects, link) {
++            if (!mem->bo->has_client_visible_address)
++               continue;
++
++            result = anv_execbuf_add_bo(device, execbuf, mem->bo, NULL, 0);
++            if (result != VK_SUCCESS)
++               return result;
++         }
++      }
+    }
+ 
+    bool no_reloc = true;
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index e3aeabb..e6027e5 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -178,7 +178,8 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_8bit_storage                      = device->info.ver >= 8,
+       .KHR_16bit_storage                     = device->info.ver >= 8 && !device->instance->drirc.performance.no_16bit,
+       .KHR_bind_memory2                      = true,
+-      .KHR_buffer_device_address             = device->has_a64_buffer_access,
++      .KHR_buffer_device_address             = device->has_a64_buffer_access ||
++                                               device->has_flat_buffer_access,
+       .KHR_calibrated_timestamps             = device->has_reg_timestamp,
+       .KHR_copy_commands2                    = true,
+       .KHR_create_renderpass2                = true,
+@@ -254,7 +255,8 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_zero_initialize_workgroup_memory  = true,
+       .EXT_4444_formats                      = true,
+       .EXT_border_color_swizzle              = device->info.ver >= 8,
+-      .EXT_buffer_device_address             = device->has_a64_buffer_access,
++      .EXT_buffer_device_address             = device->has_a64_buffer_access ||
++                                               device->has_flat_buffer_access,
+       .EXT_calibrated_timestamps             = device->has_reg_timestamp,
+       .EXT_color_write_enable                = true,
+       .EXT_conditional_rendering             = device->info.verx10 >= 75,
+@@ -449,7 +451,8 @@ get_features(const struct anv_physical_device *pdevice,
+       .separateDepthStencilLayouts         = true,
+       .hostQueryReset                      = true,
+       .timelineSemaphore                   = true,
+-      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access,
++      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access ||
++                                             pdevice->has_flat_buffer_access,
+       .bufferDeviceAddressCaptureReplay    = pdevice->has_a64_buffer_access,
+       .bufferDeviceAddressMultiDevice      = false,
+       .vulkanMemoryModel                   = true,
+@@ -976,7 +979,7 @@ get_properties(const struct anv_physical_device *pdevice,
+ #if DETECT_OS_ANDROID
+       .apiVersion = ANV_API_VERSION,
+ #else
+-      .apiVersion = (pdevice->use_softpin || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
++      .apiVersion = (pdevice->use_softpin || pdevice->has_flat_buffer_access || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
+          ANV_API_VERSION_1_3 : ANV_API_VERSION_1_2,
+ #endif /* DETECT_OS_ANDROID */
+       .driverVersion = vk_get_driver_version(),
+@@ -1782,6 +1785,13 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    device->has_a64_buffer_access = device->info.ver >= 8 &&
+                                    device->use_softpin;
+ 
++   int softpin = 0;
++   device->has_flat_buffer_access =
++      device->info.ver == 7 && device->use_relocations &&
++      device->gtt_size >= ANV_FLAT_WINDOW_ADDRESS + ANV_FLAT_WINDOW_SIZE &&
++      intel_gem_get_param(fd, I915_PARAM_HAS_EXEC_SOFTPIN, &softpin) &&
++      softpin > 0;
++
+    /* We've had bindless samplers since Ivy Bridge (forever in Vulkan terms)
+     * because it's just a matter of setting the sampler address in the sample
+     * message header.  However, we've not bothered to wire it up for vec4 so
+@@ -2560,6 +2570,17 @@ VkResult anv_CreateDevice(
+                          HIGH_HEAP_MIN_ADDRESS);
+    }
+ 
++   if (physical_device->has_flat_buffer_access) {
++      if (pthread_mutex_init(&device->vma_mutex, NULL) != 0) {
++         result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++         goto fail_queues;
++      }
++
++      util_vma_heap_init(&device->vma_flat, ANV_FLAT_WINDOW_ADDRESS,
++                         ANV_FLAT_WINDOW_SIZE);
++      device->vma_flat.alloc_high = false;
++   }
++
+    list_inithead(&device->memory_objects);
+ 
+    /* On Broadwell and later, we can use batch chaining to more efficiently
+@@ -2672,6 +2693,18 @@ VkResult anv_CreateDevice(
+                        .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
+    assert(device->null_surface_state.offset == 0);
+ 
++   if (physical_device->has_flat_buffer_access) {
++      device->flat_surface_state =
++         anv_state_pool_alloc(&device->surface_state_pool,
++                              device->isl_dev.ss.size,
++                              device->isl_dev.ss.align);
++      anv_fill_buffer_surface_state(device, device->flat_surface_state,
++                                    ISL_FORMAT_RAW, ISL_SWIZZLE_IDENTITY,
++                                    ISL_SURF_USAGE_STORAGE_BIT,
++                                    anv_address_from_u64(ANV_FLAT_WINDOW_ADDRESS),
++                                    ANV_FLAT_WINDOW_SIZE, 1);
++   }
++
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
+    result = anv_genX(device->info, init_device_state)(device);
+@@ -2887,6 +2920,12 @@ anv_vma_alloc(struct anv_device *device,
+ 
+    uint64_t addr = 0;
+ 
++   if (device->physical->has_flat_buffer_access) {
++      assert(alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS);
++      addr = util_vma_heap_alloc(&device->vma_flat, size, align);
++      goto done;
++   }
++
+    if (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) {
+       if (client_address) {
+          if (util_vma_heap_alloc_addr(&device->vma_cva,
+@@ -2923,7 +2962,9 @@ anv_vma_free(struct anv_device *device,
+ 
+    pthread_mutex_lock(&device->vma_mutex);
+ 
+-   if (addr_48b >= LOW_HEAP_MIN_ADDRESS &&
++   if (device->physical->has_flat_buffer_access) {
++      util_vma_heap_free(&device->vma_flat, addr_48b, size);
++   } else if (addr_48b >= LOW_HEAP_MIN_ADDRESS &&
+        addr_48b <= LOW_HEAP_MAX_ADDRESS) {
+       util_vma_heap_free(&device->vma_lo, addr_48b, size);
+    } else if (addr_48b >= CLIENT_VISIBLE_HEAP_MIN_ADDRESS &&
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index f195465..b1bc7e6 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -64,6 +64,13 @@ anv_nir_ubo_addr_format(const struct anv_physical_device *pdevice,
+    }
+ }
+ 
++static inline nir_address_format
++anv_nir_global_addr_format(const struct anv_physical_device *pdevice)
++{
++   return pdevice->has_flat_buffer_access ? nir_address_format_2x32bit_global
++                                          : nir_address_format_64bit_global;
++}
++
+ bool anv_nir_lower_ubo_loads(nir_shader *shader);
+ 
+ bool anv_nir_apply_pipeline_layout(nir_shader *shader,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index d1da8df..b63fa2e 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -46,8 +46,10 @@ struct apply_pipeline_layout_state {
+    struct set *lowered_instrs;
+ 
+    bool uses_constants;
++   bool uses_flat;
+    bool has_dynamic_buffers;
+    uint8_t constants_offset;
++   uint8_t flat_offset;
+    struct {
+       bool desc_buffer_used;
+       uint8_t desc_offset;
+@@ -141,6 +143,13 @@ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+          state->uses_constants = true;
+          break;
+ 
++      case nir_intrinsic_load_global_2x32:
++      case nir_intrinsic_store_global_2x32:
++      case nir_intrinsic_global_atomic_2x32:
++      case nir_intrinsic_global_atomic_swap_2x32:
++         state->uses_flat = true;
++         break;
++
+       default:
+          break;
+       }
+@@ -1231,6 +1240,69 @@ compare_binding_infos(const void *_a, const void *_b)
+    return a->binding - b->binding;
+ }
+ 
++static bool
++lower_global_to_flat(nir_builder *b, nir_intrinsic_instr *intrin, void *_state)
++{
++   const struct apply_pipeline_layout_state *state = _state;
++   unsigned addr_src = 0;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_store_global_2x32:
++      addr_src = 1;
++      break;
++   case nir_intrinsic_load_global_2x32:
++   case nir_intrinsic_global_atomic_2x32:
++   case nir_intrinsic_global_atomic_swap_2x32:
++      break;
++   default:
++      return false;
++   }
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *index = nir_imm_int(b, state->flat_offset);
++   nir_def *offset =
++      nir_iadd_imm(b, nir_channel(b, intrin->src[addr_src].ssa, 0),
++                   -(int64_t)ANV_FLAT_WINDOW_ADDRESS);
++   nir_def *res = NULL;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global_2x32:
++      res = nir_load_ssbo(b, intrin->def.num_components, intrin->def.bit_size,
++                          index, offset,
++                          .access = nir_intrinsic_access(intrin),
++                          .align_mul = nir_intrinsic_align_mul(intrin),
++                          .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   case nir_intrinsic_store_global_2x32:
++      nir_store_ssbo(b, intrin->src[0].ssa, index, offset,
++                     .write_mask = nir_intrinsic_write_mask(intrin),
++                     .access = nir_intrinsic_access(intrin),
++                     .align_mul = nir_intrinsic_align_mul(intrin),
++                     .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   case nir_intrinsic_global_atomic_2x32:
++      res = nir_ssbo_atomic(b, intrin->def.bit_size, index, offset,
++                            intrin->src[1].ssa,
++                            .access = nir_intrinsic_access(intrin),
++                            .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   case nir_intrinsic_global_atomic_swap_2x32:
++      res = nir_ssbo_atomic_swap(b, intrin->def.bit_size, index, offset,
++                                 intrin->src[1].ssa, intrin->src[2].ssa,
++                                 .access = nir_intrinsic_access(intrin),
++                                 .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   default:
++      UNREACHABLE("invalid intrinsic");
++   }
++
++   if (res)
++      nir_def_rewrite_uses(&intrin->def, res);
++   nir_instr_remove(&intrin->instr);
++   return true;
++}
++
+ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
+@@ -1277,6 +1349,15 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       map->surface_count++;
+    }
+ 
++   if (state.uses_flat) {
++      state.flat_offset = map->surface_count;
++      map->surface_to_descriptor[map->surface_count].set =
++         ANV_DESCRIPTOR_SET_FLAT;
++      map->surface_count++;
++      nir_shader_intrinsics_pass(shader, lower_global_to_flat,
++                                 nir_metadata_control_flow, &state);
++   }
++
+    unsigned used_binding_count = 0;
+    for (uint32_t set = 0; set < layout->num_sets; set++) {
+       struct anv_descriptor_set_layout *set_layout = layout->set[set].layout;
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 573fa82..7978d81 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -62,7 +62,7 @@ anv_shader_stage_to_nir(struct anv_device *device,
+    const struct spirv_to_nir_options spirv_options = {
+       .ubo_addr_format = anv_nir_ubo_addr_format(pdevice, robust_flags),
+       .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, robust_flags),
+-      .phys_ssbo_addr_format = nir_address_format_64bit_global,
++      .phys_ssbo_addr_format = anv_nir_global_addr_format(pdevice),
+       .push_const_addr_format = nir_address_format_logical,
+ 
+       /* TODO: Consider changing this to an address format that has the NULL
+@@ -499,7 +499,7 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+             });
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+-            nir_address_format_64bit_global);
++            anv_nir_global_addr_format(pdevice));
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+             nir_address_format_32bit_offset);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 07996ca..fdeecd4 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -445,10 +445,8 @@ static inline bool
+ anv_bo_is_pinned(struct anv_bo *bo)
+ {
+ #if defined(GFX_VERx10) && GFX_VERx10 < 80
+-   /* Haswell and earlier never use softpin */
+-   assert(!(bo->flags & EXEC_OBJECT_PINNED));
+    assert(!bo->has_fixed_address);
+-   return false;
++   return (bo->flags & EXEC_OBJECT_PINNED) != 0;
+ #else
+    /* If we don't have a GFX_VERx10 #define, we need to look at the BO.  Also,
+     * for GFX version 8, we need to look at the BO because Broadwell softpins
+@@ -867,6 +865,7 @@ struct anv_physical_device {
+ 
+     /** True if we can access buffers using A64 messages */
+     bool                                        has_a64_buffer_access;
++    bool                                        has_flat_buffer_access;
+     /** True if we can use bindless access for samplers */
+     bool                                        has_bindless_samplers;
+ 
+@@ -998,6 +997,7 @@ struct anv_device {
+     struct util_vma_heap                        vma_lo;
+     struct util_vma_heap                        vma_cva;
+     struct util_vma_heap                        vma_hi;
++    struct util_vma_heap                        vma_flat;
+ 
+     /** List of all anv_device_memory objects */
+     struct list_head                            memory_objects;
+@@ -1036,6 +1036,7 @@ struct anv_device {
+ 
+     struct anv_bo *                             trivial_batch_bo;
+     struct anv_state                            null_surface_state;
++    struct anv_state                            flat_surface_state;
+ 
+     struct vk_pipeline_cache *                  default_pipeline_cache;
+     struct vk_pipeline_cache *                  internal_cache;
+@@ -1860,6 +1861,10 @@ anv_descriptor_set_write_template(struct anv_device *device,
+                                   const struct vk_descriptor_update_template *template,
+                                   const void *data);
+ 
++#define ANV_FLAT_WINDOW_ADDRESS             0x40000000ull
++#define ANV_FLAT_WINDOW_SIZE                0x3f000000ull
++
++#define ANV_DESCRIPTOR_SET_FLAT             (UINT8_MAX - 6)
+ #define ANV_DESCRIPTOR_SET_NULL             (UINT8_MAX - 5)
+ #define ANV_DESCRIPTOR_SET_PUSH_CONSTANTS   (UINT8_MAX - 4)
+ #define ANV_DESCRIPTOR_SET_DESCRIPTORS      (UINT8_MAX - 3)
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 844d55f..de91f59 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2166,6 +2166,10 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          bt_map[s] = 0;
+          break;
+ 
++      case ANV_DESCRIPTOR_SET_FLAT:
++         bt_map[s] = cmd_buffer->device->flat_surface_state.offset + state_offset;
++         break;
++
+       case ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS:
+          /* Color attachment binding */
+          assert(shader->stage == MESA_SHADER_FRAGMENT);
+-- 
+2.56.1
+

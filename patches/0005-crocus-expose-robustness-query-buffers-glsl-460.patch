@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:01:34 +0000
+Subject: [PATCH] ivb-0005
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_screen.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 249ab8e..f3d8955 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -321,7 +321,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+    caps->alpha_to_coverage_dither_control = devinfo->ver >= 7;
+ 
+    caps->query_buffer_object =
+-   caps->robust_buffer_access_behavior = devinfo->verx10 >= 75;
++   caps->robust_buffer_access_behavior = devinfo->ver >= 7;
+ 
+    caps->cull_distance =
+    caps->query_pipeline_statistics_single =
+@@ -353,8 +353,8 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+       ELK_MAX_SOL_BINDINGS / CROCUS_MAX_SOL_BUFFERS;
+    caps->max_stream_output_interleaved_components = ELK_MAX_SOL_BINDINGS;
+    caps->glsl_feature_level_compatibility =
+-   caps->glsl_feature_level = devinfo->verx10 >= 75 ? 460 :
+-      (devinfo->ver >= 7 ? 420 : (devinfo->ver >= 6 ? 330 : 140));
++   caps->glsl_feature_level = devinfo->ver >= 7 ? 460 :
++      (devinfo->ver >= 6 ? 330 : 140);
+    caps->clip_planes = devinfo->verx10 < 45 ? 6 : 1; // defaults to MAX (8)
+    /* 3DSTATE_CONSTANT_XS requires the start of UBOs to be 32B aligned */
+    caps->constant_buffer_offset_alignment = 32;
+-- 
+2.56.1
+

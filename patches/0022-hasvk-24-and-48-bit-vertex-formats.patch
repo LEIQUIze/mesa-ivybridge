@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:40:42 +0000
+Subject: [PATCH] ivb-0022
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/genX_pipeline.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index f727f1c..3046bd4 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -150,10 +150,8 @@ emit_vertex_input(struct anv_graphics_pipeline *pipeline,
+    }
+ 
+    u_foreach_bit(a, vi->attributes_valid) {
+-      enum isl_format format = anv_get_isl_format(pipeline->base.device->info,
+-                                                  vi->attributes[a].format,
+-                                                  VK_IMAGE_ASPECT_COLOR_BIT,
+-                                                  VK_IMAGE_TILING_LINEAR);
++      enum isl_format format =
++         anv_get_format(vi->attributes[a].format)->planes[0].isl_format;
+       assume(format < ISL_NUM_FORMATS);
+ 
+       uint32_t binding = vi->attributes[a].binding;
+-- 
+2.56.1
+

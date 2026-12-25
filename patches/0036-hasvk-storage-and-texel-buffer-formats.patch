@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:49:08 +0000
+Subject: [PATCH] ivb-0036
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_formats.c | 8 +++++++-
+ src/intel/vulkan_hasvk/anv_image.c   | 8 +++++---
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index 83afb44..2c3850a 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -649,7 +649,9 @@ anv_get_image_format_features2(const struct intel_device_info *devinfo,
+     */
+    if (isl_format_supports_typed_reads(devinfo, base_isl_format))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+-   if (isl_format_supports_typed_writes(devinfo, base_isl_format))
++   if (isl_format_supports_typed_writes(devinfo, base_isl_format) &&
++       (devinfo->verx10 != 70 ||
++        isl_swizzle_is_identity(base_plane_format.swizzle)))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+ 
+    /* Keep this old behavior on VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT.
+@@ -878,6 +880,10 @@ get_buffer_format_features2(const struct intel_device_info *devinfo,
+    if (vk_format_is_depth_or_stencil(vk_format))
+       return 0;
+ 
++   if (devinfo->verx10 == 70 &&
++       !isl_swizzle_is_identity(anv_format->planes[0].swizzle))
++      return 0;
++
+    if (isl_format_supports_sampling(devinfo, isl_format) &&
+        !isl_format_is_compressed(isl_format))
+       flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index a4fffa3..1cc3d42 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2638,9 +2638,11 @@ anv_CreateBufferView(VkDevice _device,
+    const VkBufferUsageFlags buffer_usage =
+       view_usage_info != NULL ? view_usage_info->usage : buffer->vk.usage;
+ 
+-   struct anv_format_plane format;
+-   format = anv_get_format_plane(device->info, pCreateInfo->format,
+-                                 0, VK_IMAGE_TILING_LINEAR);
++   const struct anv_format_plane format =
++      device->info->verx10 == 70 ?
++      anv_get_format(pCreateInfo->format)->planes[0] :
++      anv_get_format_plane(device->info, pCreateInfo->format,
++                           0, VK_IMAGE_TILING_LINEAR);
+ 
+    const uint32_t format_bs = isl_format_get_layout(format.isl_format)->bpb / 8;
+    view->range = vk_buffer_range(&buffer->vk, pCreateInfo->offset,
+-- 
+2.56.1
+

@@ -1,0 +1,951 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:57:14 +0000
+Subject: [PATCH] ivb-0027
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_device.c      |  14 +-
+ src/intel/vulkan_hasvk/anv_genX.h        |  11 +
+ src/intel/vulkan_hasvk/anv_private.h     |  11 +-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c |  74 +++-
+ src/intel/vulkan_hasvk/genX_query.c      | 465 ++++++++++++++++-------
+ 5 files changed, 414 insertions(+), 161 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 88e03eb..e487875 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1065,7 +1065,8 @@ get_properties(const struct anv_physical_device *pdevice,
+       .subTexelPrecisionBits                    = 8,
+       .mipmapPrecisionBits                      = 8,
+       .maxDrawIndexedIndexValue                 = UINT32_MAX,
+-      .maxDrawIndirectCount                     = UINT32_MAX,
++      .maxDrawIndirectCount                     = devinfo->verx10 == 70 ?
++                                                  UINT16_MAX : UINT32_MAX,
+       .maxSamplerLodBias                        = 16,
+       .maxSamplerAnisotropy                     = 16,
+       .maxViewports                             = MAX_VIEWPORTS,
+@@ -2752,7 +2753,7 @@ VkResult anv_CreateDevice(
+       device->vk.enabled_features.robustBufferAccess ||
+       device->vk.enabled_features.nullDescriptor;
+ 
+-   simple_mtx_init(&device->query_copy.mutex, mtx_plain);
++   simple_mtx_init(&device->internal_shaders.mutex, mtx_plain);
+ 
+    anv_device_init_blorp(device);
+ 
+@@ -2826,10 +2827,11 @@ void anv_DestroyDevice(
+ 
+    anv_device_utrace_finish(device);
+ 
+-   anv_DestroyPipeline(_device, device->query_copy.pipeline, NULL);
+-   anv_DestroyPipelineLayout(_device, device->query_copy.layout, NULL);
+-   anv_DestroyDescriptorSetLayout(_device, device->query_copy.set_layout, NULL);
+-   simple_mtx_destroy(&device->query_copy.mutex);
++   for (unsigned i = 0; i < ANV_INTERNAL_SHADER_COUNT; i++)
++      anv_DestroyPipeline(_device, device->internal_shaders.pipelines[i], NULL);
++   anv_DestroyPipelineLayout(_device, device->internal_shaders.layout, NULL);
++   anv_DestroyDescriptorSetLayout(_device, device->internal_shaders.set_layout, NULL);
++   simple_mtx_destroy(&device->internal_shaders.mutex);
+ 
+    anv_device_finish_blorp(device);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_genX.h b/src/intel/vulkan_hasvk/anv_genX.h
+index 3ff7439..6615152 100644
+--- a/src/intel/vulkan_hasvk/anv_genX.h
++++ b/src/intel/vulkan_hasvk/anv_genX.h
+@@ -68,6 +68,17 @@ void genX(cmd_buffer_update_dirty_vbs_for_gfx8_vb_flush)(struct anv_cmd_buffer *
+                                                          uint32_t access_type,
+                                                          uint64_t vb_used);
+ 
++struct anv_address
++genX(cmd_buffer_scale_indirect)(struct anv_cmd_buffer *cmd_buffer,
++                                struct anv_address address,
++                                uint32_t stride,
++                                uint32_t draw_count,
++                                uint32_t draw_size,
++                                uint32_t multiplier);
++
++void genX(cmd_buffer_wait_host_event)(struct anv_cmd_buffer *cmd_buffer,
++                                      struct anv_address address);
++
+ void genX(flush_pipeline_select_3d)(struct anv_cmd_buffer *cmd_buffer);
+ void genX(flush_pipeline_select_gpgpu)(struct anv_cmd_buffer *cmd_buffer);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index c5939aa..5b7de53 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -983,6 +983,13 @@ anv_device_upload_nir(struct anv_device *device,
+                       const struct nir_shader *nir,
+                       unsigned char blake3_key[BLAKE3_KEY_LEN]);
+ 
++enum anv_internal_shader {
++   ANV_INTERNAL_SHADER_QUERY_COPY,
++   ANV_INTERNAL_SHADER_SCALE_INDIRECT,
++   ANV_INTERNAL_SHADER_WAIT_EVENT,
++   ANV_INTERNAL_SHADER_COUNT,
++};
++
+ struct anv_device {
+     struct vk_device                            vk;
+ 
+@@ -1048,8 +1055,8 @@ struct anv_device {
+        simple_mtx_t                             mutex;
+        VkDescriptorSetLayout                    set_layout;
+        VkPipelineLayout                         layout;
+-       VkPipeline                               pipeline;
+-    } query_copy;
++       VkPipeline                               pipelines[ANV_INTERNAL_SHADER_COUNT];
++    } internal_shaders;
+     struct blorp_context                        blorp;
+ 
+     struct anv_state                            border_colors;
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 114fbe5..7d92171 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -3951,12 +3951,33 @@ void genX(CmdDrawIndirectByteCountEXT)(
+ #endif /* GFX_VERx10 >= 75 */
+ }
+ 
++static struct anv_address
++prepare_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
++                       struct anv_address address,
++                       uint32_t draw_count,
++                       uint32_t draw_size,
++                       uint32_t *stride)
++{
++#if GFX_VERx10 == 70
++   const uint32_t multiplier =
++      cmd_buffer->state.gfx.pipeline->instance_multiplier;
++   if (multiplier > 1 && draw_count > 0) {
++      address = genX(cmd_buffer_scale_indirect)(cmd_buffer, address, *stride,
++                                                draw_count, draw_size,
++                                                multiplier);
++      *stride = sizeof(VkDrawIndexedIndirectCommand);
++   }
++#endif
++   return address;
++}
++
+ static void
+ load_indirect_parameters(struct anv_cmd_buffer *cmd_buffer,
+                          struct anv_address addr,
+                          bool indexed)
+ {
+-   struct anv_graphics_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   ASSERTED struct anv_graphics_pipeline *pipeline =
++      cmd_buffer->state.gfx.pipeline;
+ 
+    struct mi_builder b;
+    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
+@@ -3965,15 +3986,12 @@ load_indirect_parameters(struct anv_cmd_buffer *cmd_buffer,
+                 mi_mem32(anv_address_add(addr, 0)));
+ 
+    struct mi_value instance_count = mi_mem32(anv_address_add(addr, 4));
+-   if (pipeline->instance_multiplier > 1) {
+ #if GFX_VERx10 >= 75
++   if (pipeline->instance_multiplier > 1) {
+       instance_count = mi_imul_imm(&b, instance_count,
+                                    pipeline->instance_multiplier);
+-#else
+-      anv_finishme("Multiview + indirect draw requires MI_MATH; "
+-                   "MI_MATH is not supported on Ivy Bridge");
+-#endif
+    }
++#endif
+    mi_store(&b, mi_reg32(GFX7_3DPRIM_INSTANCE_COUNT), instance_count);
+ 
+    mi_store(&b, mi_reg32(GFX7_3DPRIM_START_VERTEX),
+@@ -4012,13 +4030,18 @@ void genX(CmdDrawIndirect)(
+                         drawCount);
+    trace_intel_begin_draw_indirect(&cmd_buffer->trace);
+ 
++   struct anv_address draws =
++      prepare_indirect_draws(cmd_buffer,
++                             anv_address_add(buffer->address, offset),
++                             drawCount, sizeof(VkDrawIndirectCommand), &stride);
++
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
+ 
+    if (cmd_buffer->state.conditional_render_enabled)
+       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
+ 
+    for (uint32_t i = 0; i < drawCount; i++) {
+-      struct anv_address draw = anv_address_add(buffer->address, offset);
++      struct anv_address draw = anv_address_add(draws, (uint64_t)i * stride);
+ 
+       if (vs_prog_data->uses_firstvertex ||
+           vs_prog_data->uses_baseinstance)
+@@ -4042,7 +4065,6 @@ void genX(CmdDrawIndirect)(
+ 
+       update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, SEQUENTIAL);
+ 
+-      offset += stride;
+    }
+ 
+    trace_intel_end_draw_indirect(&cmd_buffer->trace, drawCount, 0, 0);
+@@ -4069,13 +4091,18 @@ void genX(CmdDrawIndexedIndirect)(
+                         drawCount);
+    trace_intel_begin_draw_indexed_indirect(&cmd_buffer->trace);
+ 
++   struct anv_address draws =
++      prepare_indirect_draws(cmd_buffer,
++                             anv_address_add(buffer->address, offset),
++                             drawCount, sizeof(VkDrawIndexedIndirectCommand), &stride);
++
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
+ 
+    if (cmd_buffer->state.conditional_render_enabled)
+       genX(cmd_emit_conditional_render_predicate)(cmd_buffer);
+ 
+    for (uint32_t i = 0; i < drawCount; i++) {
+-      struct anv_address draw = anv_address_add(buffer->address, offset);
++      struct anv_address draw = anv_address_add(draws, (uint64_t)i * stride);
+ 
+       /* TODO: We need to stomp base vertex to 0 somehow */
+       if (vs_prog_data->uses_firstvertex ||
+@@ -4100,7 +4127,6 @@ void genX(CmdDrawIndexedIndirect)(
+ 
+       update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, RANDOM);
+ 
+-      offset += stride;
+    }
+ 
+    trace_intel_end_draw_indexed_indirect(&cmd_buffer->trace, drawCount, 0, 0);
+@@ -4232,6 +4258,11 @@ void genX(CmdDrawIndirectCount)(
+                         0);
+    trace_intel_begin_draw_indirect_count(&cmd_buffer->trace);
+ 
++   struct anv_address draws =
++      prepare_indirect_draws(cmd_buffer,
++                             anv_address_add(buffer->address, offset),
++                             maxDrawCount, sizeof(VkDrawIndirectCommand), &stride);
++
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
+ 
+    struct mi_builder b;
+@@ -4242,7 +4273,7 @@ void genX(CmdDrawIndirectCount)(
+       prepare_for_draw_count_predicate(cmd_buffer, &b, count_address);
+ 
+    for (uint32_t i = 0; i < maxDrawCount; i++) {
+-      struct anv_address draw = anv_address_add(buffer->address, offset);
++      struct anv_address draw = anv_address_add(draws, (uint64_t)i * stride);
+ 
+       emit_draw_count_predicate_cond(cmd_buffer, &b, i, max);
+ 
+@@ -4268,7 +4299,6 @@ void genX(CmdDrawIndirectCount)(
+ 
+       update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, SEQUENTIAL);
+ 
+-      offset += stride;
+    }
+ 
+    mi_value_unref(&b, max);
+@@ -4302,6 +4332,11 @@ void genX(CmdDrawIndexedIndirectCount)(
+                         0);
+    trace_intel_begin_draw_indexed_indirect_count(&cmd_buffer->trace);
+ 
++   struct anv_address draws =
++      prepare_indirect_draws(cmd_buffer,
++                             anv_address_add(buffer->address, offset),
++                             maxDrawCount, sizeof(VkDrawIndexedIndirectCommand), &stride);
++
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
+ 
+    struct mi_builder b;
+@@ -4312,7 +4347,7 @@ void genX(CmdDrawIndexedIndirectCount)(
+       prepare_for_draw_count_predicate(cmd_buffer, &b, count_address);
+ 
+    for (uint32_t i = 0; i < maxDrawCount; i++) {
+-      struct anv_address draw = anv_address_add(buffer->address, offset);
++      struct anv_address draw = anv_address_add(draws, (uint64_t)i * stride);
+ 
+       emit_draw_count_predicate_cond(cmd_buffer, &b, i, max);
+ 
+@@ -4339,7 +4374,6 @@ void genX(CmdDrawIndexedIndirectCount)(
+ 
+       update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, RANDOM);
+ 
+-      offset += stride;
+    }
+ 
+    mi_value_unref(&b, max);
+@@ -5910,6 +5944,18 @@ void genX(CmdWaitEvents2)(
+          };
+       }
+    }
++#elif GFX_VERx10 == 70
++   for (uint32_t i = 0; i < eventCount; i++) {
++      ANV_FROM_HANDLE(anv_event, event, pEvents[i]);
++
++      if (vk_collect_dependency_info_src_stages(&pDependencyInfos[i]) &
++          VK_PIPELINE_STAGE_2_HOST_BIT) {
++         genX(cmd_buffer_wait_host_event)(cmd_buffer, (struct anv_address) {
++            cmd_buffer->device->dynamic_state_pool.block_pool.bo,
++            event->state.offset
++         });
++      }
++   }
+ #else
+    anv_finishme("Implement events on gfx7");
+ #endif
+diff --git a/src/intel/vulkan_hasvk/genX_query.c b/src/intel/vulkan_hasvk/genX_query.c
+index b11c513..d908a4d 100644
+--- a/src/intel/vulkan_hasvk/genX_query.c
++++ b/src/intel/vulkan_hasvk/genX_query.c
+@@ -1537,10 +1537,28 @@ struct query_copy_push {
+    uint32_t flags;
+ };
+ 
+-#define QUERY_COPY_LOCAL_SIZE 8
++struct scale_indirect_push {
++   uint32_t draw_count;
++   uint32_t src_offset;
++   uint32_t src_stride;
++   uint32_t multiplier;
++};
++
++struct wait_event_push {
++   uint32_t src_offset;
++};
++
++#define INTERNAL_PUSH_SIZE 32
++#define INTERNAL_LOCAL_SIZE 8
++#define SCALED_INDIRECT_DWORDS 5
++
++#define load_push(type, field)                                               \
++   nir_load_push_constant(b, 1, 32,                                          \
++                          nir_imm_int(b, offsetof(struct type, field)),      \
++                          .base = 0, .range = sizeof(struct type))
+ 
+ static nir_deref_instr *
+-query_copy_buffer(nir_builder *b, struct anv_device *device, unsigned binding)
++internal_buffer(nir_builder *b, struct anv_device *device, unsigned binding)
+ {
+    const nir_address_format format =
+       anv_nir_ssbo_addr_format(device->physical, 0);
+@@ -1560,46 +1578,29 @@ query_copy_buffer(nir_builder *b, struct anv_device *device, unsigned binding)
+ }
+ 
+ static nir_deref_instr *
+-query_copy_dword(nir_builder *b, nir_deref_instr *buffer, nir_def *offset)
++internal_dword(nir_builder *b, nir_deref_instr *buffer, nir_def *offset)
+ {
+    return nir_build_deref_ptr_as_array(b, buffer, nir_ushr_imm(b, offset, 2));
+ }
+ 
+-static nir_shader *
+-build_query_copy_shader(struct anv_device *device)
++static void
++build_query_copy_shader(nir_builder *b, struct anv_device *device)
+ {
+-   nir_builder builder =
+-      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+-                                     device->physical->compiler->nir_options[MESA_SHADER_COMPUTE],
+-                                     "anv query copy");
+-   nir_builder *b = &builder;
+-
+-   b->shader->info.internal = true;
+-   b->shader->info.workgroup_size[0] = QUERY_COPY_LOCAL_SIZE;
+-   b->shader->info.workgroup_size[1] = 1;
+-   b->shader->info.workgroup_size[2] = 1;
+-   b->shader->num_uniforms = sizeof(struct query_copy_push);
+-
+-#define load_push(field)                                                     \
+-   nir_load_push_constant(b, 1, 32,                                          \
+-                          nir_imm_int(b, offsetof(struct query_copy_push, field)), \
+-                          .base = 0, .range = sizeof(struct query_copy_push))
+-
+    nir_def *query = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+-   nir_def *flags = load_push(flags);
+-   nir_def *result_count = load_push(result_count);
++   nir_def *flags = load_push(query_copy_push, flags);
++   nir_def *result_count = load_push(query_copy_push, result_count);
+ 
+-   nir_deref_instr *src = query_copy_buffer(b, device, 0);
+-   nir_deref_instr *dst = query_copy_buffer(b, device, 1);
++   nir_deref_instr *src = internal_buffer(b, device, 0);
++   nir_deref_instr *dst = internal_buffer(b, device, 1);
+ 
+-   nir_push_if(b, nir_ult(b, query, load_push(query_count)));
++   nir_push_if(b, nir_ult(b, query, load_push(query_copy_push, query_count)));
+    {
+       nir_def *slot =
+-         nir_iadd(b, load_push(src_offset),
+-                  nir_imul(b, query, load_push(src_stride)));
++         nir_iadd(b, load_push(query_copy_push, src_offset),
++                  nir_imul(b, query, load_push(query_copy_push, src_stride)));
+       nir_def *out =
+-         nir_iadd(b, load_push(dst_offset),
+-                  nir_imul(b, query, load_push(dst_stride)));
++         nir_iadd(b, load_push(query_copy_push, dst_offset),
++                  nir_imul(b, query, load_push(query_copy_push, dst_stride)));
+ 
+       nir_def *is_64_bit = nir_test_mask(b, flags, QUERY_COPY_64_BIT);
+       nir_def *single = nir_test_mask(b, flags, QUERY_COPY_SINGLE_VALUE);
+@@ -1607,7 +1608,7 @@ build_query_copy_shader(struct anv_device *device)
+          nir_bcsel(b, is_64_bit, nir_imm_int(b, 3), nir_imm_int(b, 2));
+ 
+       nir_def *available =
+-         nir_ine_imm(b, nir_load_deref(b, query_copy_dword(b, src, slot)), 0);
++         nir_ine_imm(b, nir_load_deref(b, internal_dword(b, src, slot)), 0);
+ 
+       nir_push_if(b, nir_ior(b, available,
+                              nir_test_mask(b, flags, QUERY_COPY_PARTIAL)));
+@@ -1623,15 +1624,15 @@ build_query_copy_shader(struct anv_device *device)
+ 
+             nir_def *begin =
+                nir_iadd_imm(b, nir_iadd(b, slot, nir_ishl_imm(b, i, 4)), 8);
+-            nir_def *lo0 = nir_load_deref(b, query_copy_dword(b, src, begin));
++            nir_def *lo0 = nir_load_deref(b, internal_dword(b, src, begin));
+             nir_def *hi0 =
+-               nir_load_deref(b, query_copy_dword(b, src, nir_iadd_imm(b, begin, 4)));
++               nir_load_deref(b, internal_dword(b, src, nir_iadd_imm(b, begin, 4)));
+ 
+             nir_def *end = nir_iadd_imm(b, begin, 8);
+             nir_def *end_offset = nir_bcsel(b, single, begin, end);
+-            nir_def *lo1 = nir_load_deref(b, query_copy_dword(b, src, end_offset));
++            nir_def *lo1 = nir_load_deref(b, internal_dword(b, src, end_offset));
+             nir_def *hi1 =
+-               nir_load_deref(b, query_copy_dword(b, src, nir_iadd_imm(b, end_offset, 4)));
++               nir_load_deref(b, internal_dword(b, src, nir_iadd_imm(b, end_offset, 4)));
+ 
+             nir_def *borrow = nir_b2i32(b, nir_ult(b, lo1, lo0));
+             nir_def *lo = nir_bcsel(b, single, lo0, nir_isub(b, lo1, lo0));
+@@ -1642,10 +1643,10 @@ build_query_copy_shader(struct anv_device *device)
+             hi = nir_bcsel(b, available, hi, nir_imm_int(b, 0));
+ 
+             nir_def *result = nir_iadd(b, out, nir_ishl(b, i, result_shift));
+-            nir_store_deref(b, query_copy_dword(b, dst, result), lo, 1);
++            nir_store_deref(b, internal_dword(b, dst, result), lo, 1);
+             nir_push_if(b, is_64_bit);
+             {
+-               nir_store_deref(b, query_copy_dword(b, dst, nir_iadd_imm(b, result, 4)),
++               nir_store_deref(b, internal_dword(b, dst, nir_iadd_imm(b, result, 4)),
+                                hi, 1);
+             }
+             nir_pop_if(b, NULL);
+@@ -1660,11 +1661,11 @@ build_query_copy_shader(struct anv_device *device)
+       {
+          nir_def *result =
+             nir_iadd(b, out, nir_ishl(b, result_count, result_shift));
+-         nir_store_deref(b, query_copy_dword(b, dst, result),
++         nir_store_deref(b, internal_dword(b, dst, result),
+                          nir_b2i32(b, available), 1);
+          nir_push_if(b, is_64_bit);
+          {
+-            nir_store_deref(b, query_copy_dword(b, dst, nir_iadd_imm(b, result, 4)),
++            nir_store_deref(b, internal_dword(b, dst, nir_iadd_imm(b, result, 4)),
+                             nir_imm_int(b, 0), 1);
+          }
+          nir_pop_if(b, NULL);
+@@ -1672,24 +1673,108 @@ build_query_copy_shader(struct anv_device *device)
+       nir_pop_if(b, NULL);
+    }
+    nir_pop_if(b, NULL);
++}
++
++static void
++build_scale_indirect_shader(nir_builder *b, struct anv_device *device)
++{
++   nir_def *draw = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
++
++   nir_deref_instr *src = internal_buffer(b, device, 0);
++   nir_deref_instr *dst = internal_buffer(b, device, 1);
++
++   nir_push_if(b, nir_ult(b, draw, load_push(scale_indirect_push, draw_count)));
++   {
++      nir_def *in =
++         nir_iadd(b, load_push(scale_indirect_push, src_offset),
++                  nir_imul(b, draw, load_push(scale_indirect_push, src_stride)));
++      nir_def *out = nir_imul_imm(b, draw, SCALED_INDIRECT_DWORDS * 4);
++
++      for (unsigned i = 0; i < SCALED_INDIRECT_DWORDS; i++) {
++         nir_def *value =
++            nir_load_deref(b, internal_dword(b, src, nir_iadd_imm(b, in, i * 4)));
++         if (i == 1)
++            value = nir_imul(b, value, load_push(scale_indirect_push, multiplier));
++         nir_store_deref(b, internal_dword(b, dst, nir_iadd_imm(b, out, i * 4)),
++                         value, 1);
++      }
++   }
++   nir_pop_if(b, NULL);
++}
++
++static void
++build_wait_event_shader(nir_builder *b, struct anv_device *device)
++{
++   nir_deref_instr *src = internal_buffer(b, device, 0);
++   nir_deref_instr *dst = internal_buffer(b, device, 1);
++   nir_deref_instr *event =
++      internal_dword(b, src, load_push(wait_event_push, src_offset));
++
++   nir_variable *state =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "state");
++
++   nir_push_loop(b);
++   {
++      nir_def *value =
++         nir_load_deref_with_access(b, event,
++                                    ACCESS_COHERENT | ACCESS_VOLATILE);
++      nir_store_var(b, state, value, 1);
++      nir_break_if(b, nir_ieq_imm(b, value, VK_EVENT_SET));
++   }
++   nir_pop_loop(b, NULL);
++
++   nir_store_deref(b, internal_dword(b, dst, nir_imm_int(b, 0)),
++                   nir_load_var(b, state), 1);
++}
+ 
+ #undef load_push
+ 
++static nir_shader *
++build_internal_shader(struct anv_device *device, enum anv_internal_shader shader)
++{
++   nir_builder builder =
++      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++                                     device->physical->compiler->nir_options[MESA_SHADER_COMPUTE],
++                                     "anv internal %u", shader);
++   nir_builder *b = &builder;
++
++   b->shader->info.internal = true;
++   b->shader->info.workgroup_size[0] =
++      shader == ANV_INTERNAL_SHADER_WAIT_EVENT ? 1 : INTERNAL_LOCAL_SIZE;
++   b->shader->info.workgroup_size[1] = 1;
++   b->shader->info.workgroup_size[2] = 1;
++   b->shader->num_uniforms = INTERNAL_PUSH_SIZE;
++
++   switch (shader) {
++   case ANV_INTERNAL_SHADER_QUERY_COPY:
++      build_query_copy_shader(b, device);
++      break;
++   case ANV_INTERNAL_SHADER_SCALE_INDIRECT:
++      build_scale_indirect_shader(b, device);
++      break;
++   case ANV_INTERNAL_SHADER_WAIT_EVENT:
++      build_wait_event_shader(b, device);
++      break;
++   default:
++      UNREACHABLE("invalid internal shader");
++   }
++
+    return b->shader;
+ }
+ 
+ static VkResult
+-get_query_copy_pipeline(struct anv_device *device)
++get_internal_pipeline(struct anv_device *device,
++                      enum anv_internal_shader shader)
+ {
+    VkDevice _device = anv_device_to_handle(device);
+    VkResult result = VK_SUCCESS;
+ 
+-   simple_mtx_lock(&device->query_copy.mutex);
++   simple_mtx_lock(&device->internal_shaders.mutex);
+ 
+-   if (device->query_copy.pipeline != VK_NULL_HANDLE)
++   if (device->internal_shaders.pipelines[shader] != VK_NULL_HANDLE)
+       goto unlock;
+ 
+-   if (device->query_copy.set_layout == VK_NULL_HANDLE) {
++   if (device->internal_shaders.set_layout == VK_NULL_HANDLE) {
+       const VkDescriptorSetLayoutBinding bindings[] = {
+          {
+             .binding = 0,
+@@ -1711,29 +1796,29 @@ get_query_copy_pipeline(struct anv_device *device)
+          .pBindings = bindings,
+       };
+       result = anv_CreateDescriptorSetLayout(_device, &set_layout_info, NULL,
+-                                             &device->query_copy.set_layout);
++                                             &device->internal_shaders.set_layout);
+       if (result != VK_SUCCESS)
+          goto unlock;
+    }
+ 
+-   if (device->query_copy.layout == VK_NULL_HANDLE) {
++   if (device->internal_shaders.layout == VK_NULL_HANDLE) {
+       const VkPipelineLayoutCreateInfo layout_info = {
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+          .setLayoutCount = 1,
+-         .pSetLayouts = &device->query_copy.set_layout,
++         .pSetLayouts = &device->internal_shaders.set_layout,
+          .pushConstantRangeCount = 1,
+          .pPushConstantRanges = &(VkPushConstantRange) {
+             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+-            .size = sizeof(struct query_copy_push),
++            .size = INTERNAL_PUSH_SIZE,
+          },
+       };
+       result = anv_CreatePipelineLayout(_device, &layout_info, NULL,
+-                                        &device->query_copy.layout);
++                                        &device->internal_shaders.layout);
+       if (result != VK_SUCCESS)
+          goto unlock;
+    }
+ 
+-   nir_shader *nir = build_query_copy_shader(device);
++   nir_shader *nir = build_internal_shader(device, shader);
+    const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+       .nir = nir,
+@@ -1746,94 +1831,43 @@ get_query_copy_pipeline(struct anv_device *device)
+          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+          .pName = "main",
+       },
+-      .layout = device->query_copy.layout,
++      .layout = device->internal_shaders.layout,
+    };
+    result = anv_CreateComputePipelines(_device, VK_NULL_HANDLE, 1,
+                                        &pipeline_info, NULL,
+-                                       &device->query_copy.pipeline);
++                                       &device->internal_shaders.pipelines[shader]);
+    ralloc_free(nir);
+ 
+ unlock:
+-   simple_mtx_unlock(&device->query_copy.mutex);
++   simple_mtx_unlock(&device->internal_shaders.mutex);
+    return result;
+ }
+ 
+-void genX(CmdCopyQueryPoolResults)(
+-    VkCommandBuffer                             commandBuffer,
+-    VkQueryPool                                 queryPool,
+-    uint32_t                                    firstQuery,
+-    uint32_t                                    queryCount,
+-    VkBuffer                                    destBuffer,
+-    VkDeviceSize                                destOffset,
+-    VkDeviceSize                                destStride,
+-    VkQueryResultFlags                          flags)
++static void
++dispatch_internal_shader(struct anv_cmd_buffer *cmd_buffer,
++                         enum anv_internal_shader shader,
++                         const VkDescriptorBufferInfo *buffer_infos,
++                         const void *push, uint32_t push_size,
++                         uint32_t group_count)
+ {
+-   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
+-   ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
+    struct anv_device *device = cmd_buffer->device;
+    struct anv_cmd_compute_state *compute = &cmd_buffer->state.compute;
++   VkCommandBuffer commandBuffer = anv_cmd_buffer_to_handle(cmd_buffer);
+ 
+-   if (queryCount == 0)
+-      return;
+-
+-   VkResult result = get_query_copy_pipeline(device);
++   VkResult result = get_internal_pipeline(device, shader);
+    if (result != VK_SUCCESS) {
+       anv_batch_set_error(&cmd_buffer->batch, result);
+       return;
+    }
+ 
+-   const uint32_t result_size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
+-   const VkDeviceSize dst_base = ROUND_DOWN_TO(destOffset, 4096);
+-   struct query_copy_push push = {
+-      .query_count = queryCount,
+-      .src_offset = firstQuery * pool->stride,
+-      .src_stride = pool->stride,
+-      .dst_offset = destOffset - dst_base,
+-      .dst_stride = destStride,
+-      .result_count = 1,
+-      .flags =
+-         (flags & VK_QUERY_RESULT_64_BIT ? QUERY_COPY_64_BIT : 0) |
+-         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? QUERY_COPY_AVAILABILITY : 0) |
+-         (flags & VK_QUERY_RESULT_PARTIAL_BIT ? QUERY_COPY_PARTIAL : 0),
+-   };
+-
+-   switch (pool->type) {
+-   case VK_QUERY_TYPE_OCCLUSION:
+-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+-      break;
+-   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+-      push.result_count = util_bitcount(pool->pipeline_statistics);
+-      break;
+-   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+-      push.result_count = 2;
+-      break;
+-   case VK_QUERY_TYPE_TIMESTAMP:
+-      push.flags |= QUERY_COPY_SINGLE_VALUE;
+-      break;
+-   default:
+-      UNREACHABLE("unhandled query type");
+-   }
+-
+-   const uint32_t value_count =
+-      push.result_count +
+-      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 1 : 0);
+-
+-   struct anv_buffer src_buffer = {
+-      .vk = {
+-         .base = { .type = VK_OBJECT_TYPE_BUFFER },
+-         .size = (VkDeviceSize)pool->slots * pool->stride,
+-         .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
+-      },
+-      .address = { .bo = pool->bo },
+-   };
+-
+    struct anv_compute_pipeline *saved_pipeline = compute->pipeline;
+    struct anv_descriptor_set *saved_set = compute->base.descriptors[0];
+    struct anv_push_descriptor_set *saved_push_set =
+       compute->base.push_descriptors[0];
+-   uint8_t saved_push_data[sizeof(push)];
++   uint8_t saved_push_data[INTERNAL_PUSH_SIZE];
++   assert(push_size <= sizeof(saved_push_data));
+    memcpy(saved_push_data, compute->base.push_constants.client_data,
+-          sizeof(push));
++          push_size);
+ 
+    anv_add_pending_pipe_bits(cmd_buffer,
+                              ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT |
+@@ -1841,26 +1875,14 @@ void genX(CmdCopyQueryPoolResults)(
+                              ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT |
+                              ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT |
+                              ANV_PIPE_CS_STALL_BIT,
+-                             "before CopyQueryPoolResults");
++                             "before internal dispatch");
+ 
+    anv_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+-                       device->query_copy.pipeline);
++                       device->internal_shaders.pipelines[shader]);
+ 
+    compute->base.push_descriptors[0] = NULL;
+ 
+-   const VkDescriptorBufferInfo buffer_infos[] = {
+-      {
+-         .buffer = anv_buffer_to_handle(&src_buffer),
+-         .range = VK_WHOLE_SIZE,
+-      },
+-      {
+-         .buffer = destBuffer,
+-         .offset = dst_base,
+-         .range = push.dst_offset + (queryCount - 1) * destStride +
+-                  value_count * result_size,
+-      },
+-   };
+-   VkWriteDescriptorSet writes[ARRAY_SIZE(buffer_infos)];
++   VkWriteDescriptorSet writes[2];
+    for (unsigned i = 0; i < ARRAY_SIZE(writes); i++) {
+       writes[i] = (VkWriteDescriptorSet) {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+@@ -1874,28 +1896,40 @@ void genX(CmdCopyQueryPoolResults)(
+       &(VkPushDescriptorSetInfoKHR) {
+          .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR,
+          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+-         .layout = device->query_copy.layout,
++         .layout = device->internal_shaders.layout,
+          .descriptorWriteCount = ARRAY_SIZE(writes),
+          .pDescriptorWrites = writes,
+       });
+    anv_CmdPushConstants2KHR(commandBuffer,
+       &(VkPushConstantsInfoKHR) {
+          .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+-         .layout = device->query_copy.layout,
++         .layout = device->internal_shaders.layout,
+          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+-         .size = sizeof(push),
+-         .pValues = &push,
++         .size = push_size,
++         .pValues = push,
+       });
+ 
+-   genX(CmdDispatchBase)(commandBuffer, 0, 0, 0,
+-                         DIV_ROUND_UP(queryCount, QUERY_COPY_LOCAL_SIZE), 1, 1);
++   struct anv_push_descriptor_set *push_set = compute->base.push_descriptors[0];
++
++   if (push_set && shader == ANV_INTERNAL_SHADER_WAIT_EVENT) {
++      struct anv_buffer_view *bview = &push_set->set.buffer_views[0];
++      isl_buffer_fill_state(&device->isl_dev, bview->surface_state.map,
++                            .address = anv_address_physical(bview->address),
++                            .size_B = bview->range,
++                            .format = ISL_FORMAT_RAW,
++                            .swizzle = ISL_SWIZZLE_IDENTITY,
++                            .stride_B = 1,
++                            .mocs = 2);
++   }
++
++   genX(CmdDispatchBase)(commandBuffer, 0, 0, 0, group_count, 1, 1);
+ 
+    anv_add_pending_pipe_bits(cmd_buffer,
+                              ANV_PIPE_DATA_CACHE_FLUSH_BIT |
++                             ANV_PIPE_VF_CACHE_INVALIDATE_BIT |
+                              ANV_PIPE_CS_STALL_BIT,
+-                             "after CopyQueryPoolResults");
++                             "after internal dispatch");
+ 
+-   struct anv_push_descriptor_set *push_set = compute->base.push_descriptors[0];
+    if (push_set) {
+       if (push_set->set.layout)
+          anv_descriptor_set_layout_unref(device, push_set->set.layout);
+@@ -1905,7 +1939,7 @@ void genX(CmdCopyQueryPoolResults)(
+    compute->base.push_descriptors[0] = saved_push_set;
+    compute->base.descriptors[0] = saved_set;
+    memcpy(compute->base.push_constants.client_data, saved_push_data,
+-          sizeof(push));
++          push_size);
+ 
+    if (saved_pipeline) {
+       anv_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+@@ -1917,4 +1951,157 @@ void genX(CmdCopyQueryPoolResults)(
+    cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
+    cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
+ }
++
++static struct anv_buffer
++internal_buffer_view(struct anv_address address, VkDeviceSize size)
++{
++   return (struct anv_buffer) {
++      .vk = {
++         .base = { .type = VK_OBJECT_TYPE_BUFFER },
++         .size = size,
++         .usage = VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT,
++      },
++      .address = address,
++   };
++}
++
++struct anv_address
++genX(cmd_buffer_scale_indirect)(struct anv_cmd_buffer *cmd_buffer,
++                                struct anv_address address,
++                                uint32_t stride,
++                                uint32_t draw_count,
++                                uint32_t draw_size,
++                                uint32_t multiplier)
++{
++   const uint32_t scaled_size =
++      draw_count * SCALED_INDIRECT_DWORDS * sizeof(uint32_t);
++   struct anv_state state =
++      anv_cmd_buffer_alloc_dynamic_state(cmd_buffer, scaled_size, 64);
++   const struct anv_address scaled = {
++      .bo = cmd_buffer->device->dynamic_state_pool.block_pool.bo,
++      .offset = state.offset,
++   };
++
++   const uint32_t src_offset = address.offset % 4096;
++   const struct scale_indirect_push push = {
++      .draw_count = draw_count,
++      .src_offset = src_offset,
++      .src_stride = stride,
++      .multiplier = multiplier,
++   };
++
++   struct anv_buffer src =
++      internal_buffer_view(anv_address_add(address, -(int64_t)src_offset),
++                           src_offset + (uint64_t)(draw_count - 1) * stride +
++                           draw_size);
++   struct anv_buffer dst = internal_buffer_view(scaled, scaled_size);
++   const VkDescriptorBufferInfo buffer_infos[] = {
++      { .buffer = anv_buffer_to_handle(&src), .range = VK_WHOLE_SIZE },
++      { .buffer = anv_buffer_to_handle(&dst), .range = VK_WHOLE_SIZE },
++   };
++
++   dispatch_internal_shader(cmd_buffer, ANV_INTERNAL_SHADER_SCALE_INDIRECT,
++                            buffer_infos, &push, sizeof(push),
++                            DIV_ROUND_UP(draw_count, INTERNAL_LOCAL_SIZE));
++
++   return scaled;
++}
++
++void
++genX(cmd_buffer_wait_host_event)(struct anv_cmd_buffer *cmd_buffer,
++                                 struct anv_address address)
++{
++   struct anv_state state =
++      anv_cmd_buffer_alloc_dynamic_state(cmd_buffer, 64, 64);
++   const uint32_t src_offset = address.offset % 64;
++   const struct wait_event_push push = { .src_offset = src_offset };
++
++   struct anv_buffer src =
++      internal_buffer_view(anv_address_add(address, -(int64_t)src_offset), 64);
++   struct anv_buffer dst =
++      internal_buffer_view((struct anv_address) {
++                              .bo = cmd_buffer->device->dynamic_state_pool.block_pool.bo,
++                              .offset = state.offset,
++                           }, 64);
++   const VkDescriptorBufferInfo buffer_infos[] = {
++      { .buffer = anv_buffer_to_handle(&src), .range = VK_WHOLE_SIZE },
++      { .buffer = anv_buffer_to_handle(&dst), .range = VK_WHOLE_SIZE },
++   };
++
++   dispatch_internal_shader(cmd_buffer, ANV_INTERNAL_SHADER_WAIT_EVENT,
++                            buffer_infos, &push, sizeof(push), 1);
++}
++
++void genX(CmdCopyQueryPoolResults)(
++    VkCommandBuffer                             commandBuffer,
++    VkQueryPool                                 queryPool,
++    uint32_t                                    firstQuery,
++    uint32_t                                    queryCount,
++    VkBuffer                                    destBuffer,
++    VkDeviceSize                                destOffset,
++    VkDeviceSize                                destStride,
++    VkQueryResultFlags                          flags)
++{
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
++
++   if (queryCount == 0)
++      return;
++
++   const uint32_t result_size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
++   const VkDeviceSize dst_base = ROUND_DOWN_TO(destOffset, 4096);
++   struct query_copy_push push = {
++      .query_count = queryCount,
++      .src_offset = firstQuery * pool->stride,
++      .src_stride = pool->stride,
++      .dst_offset = destOffset - dst_base,
++      .dst_stride = destStride,
++      .result_count = 1,
++      .flags =
++         (flags & VK_QUERY_RESULT_64_BIT ? QUERY_COPY_64_BIT : 0) |
++         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? QUERY_COPY_AVAILABILITY : 0) |
++         (flags & VK_QUERY_RESULT_PARTIAL_BIT ? QUERY_COPY_PARTIAL : 0),
++   };
++
++   switch (pool->type) {
++   case VK_QUERY_TYPE_OCCLUSION:
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++      break;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      push.result_count = util_bitcount(pool->pipeline_statistics);
++      break;
++   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
++      push.result_count = 2;
++      break;
++   case VK_QUERY_TYPE_TIMESTAMP:
++      push.flags |= QUERY_COPY_SINGLE_VALUE;
++      break;
++   default:
++      UNREACHABLE("unhandled query type");
++   }
++
++   const uint32_t value_count =
++      push.result_count +
++      (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 1 : 0);
++
++   struct anv_buffer src_buffer =
++      internal_buffer_view((struct anv_address) { .bo = pool->bo },
++                           (VkDeviceSize)pool->slots * pool->stride);
++   const VkDescriptorBufferInfo buffer_infos[] = {
++      {
++         .buffer = anv_buffer_to_handle(&src_buffer),
++         .range = VK_WHOLE_SIZE,
++      },
++      {
++         .buffer = destBuffer,
++         .offset = dst_base,
++         .range = push.dst_offset + (queryCount - 1) * destStride +
++                  value_count * result_size,
++      },
++   };
++
++   dispatch_internal_shader(cmd_buffer, ANV_INTERNAL_SHADER_QUERY_COPY,
++                            buffer_infos, &push, sizeof(push),
++                            DIV_ROUND_UP(queryCount, INTERNAL_LOCAL_SIZE));
++}
+ #endif
+-- 
+2.56.1
+

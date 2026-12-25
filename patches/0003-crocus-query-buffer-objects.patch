@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:01:34 +0000
+Subject: [PATCH] ivb-0003
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_query.c | 25 +++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/gallium/drivers/crocus/crocus_query.c b/src/gallium/drivers/crocus/crocus_query.c
+index e3aefc9..2353070 100644
+--- a/src/gallium/drivers/crocus/crocus_query.c
++++ b/src/gallium/drivers/crocus/crocus_query.c
+@@ -721,6 +721,31 @@ crocus_get_query_result_resource(struct pipe_context *ctx,
+ 
+    res->bind_history |= PIPE_BIND_QUERY_BUFFER;
+ 
++#if GFX_VERx10 < 75
++   if (!q->ready) {
++      const bool wait = index != -1 && (flags & PIPE_QUERY_WAIT);
++
++      if (q->syncobj == crocus_batch_get_signal_syncobj(batch))
++         crocus_batch_flush(batch);
++
++      if (!crocus_wait_syncobj(ctx->screen, q->syncobj, wait ? INT64_MAX : 0))
++         calculate_result_on_cpu(devinfo, q);
++      else if (index != -1)
++         return;
++   }
++
++   if (index == -1) {
++      if (result_type <= PIPE_QUERY_TYPE_U32)
++         screen->vtbl.store_data_imm32(batch, dst_bo, offset, q->ready);
++      else
++         screen->vtbl.store_data_imm64(batch, dst_bo, offset, q->ready);
++
++      crocus_emit_pipe_control_flush(batch, "query: QBO availability",
++                                     PIPE_CONTROL_CS_STALL);
++      return;
++   }
++#endif
++
+    if (index == -1) {
+       /* They're asking for the availability of the result.  If we still
+        * have commands queued up which produce the result, submit them
+-- 
+2.56.1
+

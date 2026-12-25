@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:48:59 +0000
+Subject: [PATCH] ivb-0018
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index e6027e5..d4d25f3 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -390,7 +390,7 @@ get_features(const struct anv_physical_device *pdevice,
+       .shaderCullDistance                       = true,
+       .shaderFloat64                            = pdevice->info.ver >= 8 &&
+                                                   pdevice->info.has_64bit_float,
+-      .shaderInt64                              = pdevice->info.ver >= 8,
++      .shaderInt64                              = true,
+       .shaderInt16                              = pdevice->info.ver >= 8,
+       .shaderResourceMinLod                     = false,
+       .variableMultisampleRate                  = true,
+-- 
+2.56.1
+

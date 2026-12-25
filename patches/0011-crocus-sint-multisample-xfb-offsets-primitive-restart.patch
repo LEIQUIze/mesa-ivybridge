@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:36:02 +0000
+Subject: [PATCH] ivb-0011
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_draw.c    | 101 ++++++++++++++++++--
+ src/gallium/drivers/crocus/crocus_program.c |  33 +++++++
+ src/gallium/drivers/crocus/crocus_screen.h  |   3 +-
+ src/gallium/drivers/crocus/crocus_state.c   |  53 ++++++++--
+ src/intel/compiler/elk/elk_compiler.h       |   4 +-
+ src/intel/isl/isl_format.c                  |  15 ---
+ src/intel/vulkan_hasvk/anv_formats.c        |   4 +-
+ 7 files changed, 182 insertions(+), 31 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_draw.c b/src/gallium/drivers/crocus/crocus_draw.c
+index a25a65c..849ccbf 100644
+--- a/src/gallium/drivers/crocus/crocus_draw.c
++++ b/src/gallium/drivers/crocus/crocus_draw.c
+@@ -75,8 +75,8 @@ can_cut_index_handle_restart_index(struct crocus_context *ice,
+ }
+ 
+ static bool
+-can_cut_index_handle_prim(struct crocus_context *ice,
+-                          const struct pipe_draw_info *draw)
++can_cut_index_handle_topology(struct crocus_context *ice,
++                              const struct pipe_draw_info *draw)
+ {
+    struct crocus_screen *screen = (struct crocus_screen*)ice->ctx.screen;
+    const struct intel_device_info *devinfo = &screen->devinfo;
+@@ -85,9 +85,6 @@ can_cut_index_handle_prim(struct crocus_context *ice,
+    if (devinfo->verx10 >= 75)
+       return true;
+ 
+-   if (!can_cut_index_handle_restart_index(ice, draw))
+-      return false;
+-
+    switch (draw->mode) {
+    case MESA_PRIM_POINTS:
+    case MESA_PRIM_LINES:
+@@ -105,6 +102,85 @@ can_cut_index_handle_prim(struct crocus_context *ice,
+    return false;
+ }
+ 
++static bool
++can_cut_index_handle_prim(struct crocus_context *ice,
++                          const struct pipe_draw_info *draw)
++{
++   struct crocus_screen *screen = (struct crocus_screen*)ice->ctx.screen;
++
++   if (screen->devinfo.verx10 >= 75)
++      return true;
++
++   return can_cut_index_handle_restart_index(ice, draw) &&
++          can_cut_index_handle_topology(ice, draw);
++}
++
++static bool
++translate_restart_index(struct pipe_context *ctx,
++                        const struct pipe_draw_info *info,
++                        const struct pipe_draw_start_count_bias *draw,
++                        struct pipe_draw_info *out_info,
++                        struct pipe_draw_start_count_bias *out_draw)
++{
++   const unsigned in_size = info->index_size;
++   const unsigned out_size = in_size == 1 ? 2 : 4;
++   const uint32_t cut = out_size == 2 ? 0xffff : 0xffffffff;
++   struct pipe_transfer *transfer = NULL;
++   const uint8_t *src;
++   const unsigned start = draw->start;
++   const unsigned count = draw->count;
++
++   if (!count || count > UINT32_MAX / out_size)
++      return false;
++
++   if (info->has_user_indices) {
++      src = (const uint8_t *)info->index.user + start * in_size;
++   } else {
++      src = pipe_buffer_map_range(ctx, info->index.resource, start * in_size,
++                                  count * in_size, PIPE_MAP_READ, &transfer);
++      if (!src)
++         return false;
++   }
++
++   *out_info = *info;
++   out_info->index.resource = NULL;
++
++   unsigned offset = 0;
++   void *dst = NULL;
++   u_upload_alloc_ref(ctx->stream_uploader, 0, count * out_size, 4096,
++                      &offset, &out_info->index.resource, &dst);
++
++   if (dst) {
++      const uint32_t restart = info->restart_index;
++      for (unsigned i = 0; i < count; i++) {
++         const uint32_t index = in_size == 1 ? src[i] :
++                                in_size == 2 ? ((const uint16_t *)src)[i] :
++                                               ((const uint32_t *)src)[i];
++         const uint32_t value = index == restart ? cut : index;
++         if (out_size == 2)
++            ((uint16_t *)dst)[i] = value;
++         else
++            ((uint32_t *)dst)[i] = value;
++      }
++   }
++
++   if (transfer)
++      pipe_buffer_unmap(ctx, transfer);
++
++   if (!dst)
++      return false;
++
++   out_info->has_user_indices = false;
++   out_info->index_size = out_size;
++   out_info->restart_index = cut;
++   out_info->index_bounds_valid = false;
++
++   *out_draw = *draw;
++   out_draw->start = offset / out_size;
++
++   return true;
++}
++
+ /**
+  * Record the current primitive mode and restart information, flagging
+  * related packets as dirty if necessary.
+@@ -342,7 +418,7 @@ crocus_draw_vbo_get_vertex_count(struct pipe_context *ctx,
+    struct pipe_draw_info info = *info_in;
+    struct pipe_draw_start_count_bias draw;
+ 
+-   uint32_t val = screen->vtbl.get_so_offset(indirect->count_from_stream_output);
++   uint32_t val = screen->vtbl.get_so_offset(ctx, indirect->count_from_stream_output);
+ 
+    draw.start = 0;
+    draw.count = val;
+@@ -376,6 +452,19 @@ crocus_draw_vbo(struct pipe_context *ctx,
+       return;
+ 
+    if (info->primitive_restart && !can_cut_index_handle_prim(ice, info)) {
++      if (screen->devinfo.ver == 7 && can_cut_index_handle_topology(ice, info) &&
++          !(indirect && indirect->buffer)) {
++         struct pipe_draw_info new_info;
++         struct pipe_draw_start_count_bias new_draw;
++
++         if (translate_restart_index(ctx, info, &draws[0], &new_info, &new_draw)) {
++            crocus_draw_vbo(ctx, &new_info, drawid_offset, indirect,
++                            &new_draw, 1);
++            pipe_resource_reference(&new_info.index.resource, NULL);
++            return;
++         }
++      }
++
+       util_draw_vbo_without_prim_restart(ctx, info, drawid_offset,
+                                          indirect, draws);
+       return;
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 404788b..9281f26 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -1799,6 +1799,35 @@ crocus_update_compiled_gs(struct crocus_context *ice)
+    }
+ }
+ 
++static bool
++lower_sint_rt_outputs(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
++{
++   const struct elk_fs_prog_key *key = data;
++
++   if (intrin->intrinsic != nir_intrinsic_store_output)
++      return false;
++
++   const unsigned location = nir_intrinsic_io_semantics(intrin).location;
++   if (location < FRAG_RESULT_DATA0)
++      return false;
++
++   const unsigned rt = location - FRAG_RESULT_DATA0;
++   const unsigned bits = (key->sint8_as_uint_rts & (1u << rt)) ? 8 :
++                         (key->sint16_as_uint_rts & (1u << rt)) ? 16 : 0;
++   if (!bits)
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *value = intrin->src[0].ssa;
++   const int max = (1 << (bits - 1)) - 1;
++   value = nir_imin(b, nir_imax(b, value, nir_imm_int(b, -max - 1)),
++                    nir_imm_int(b, max));
++   value = nir_iand_imm(b, value, (1u << bits) - 1);
++   nir_src_rewrite(&intrin->src[0], value);
++   return true;
++}
++
+ /**
+  * Compile a fragment (pixel) shader, and upload the assembly.
+  */
+@@ -1833,6 +1862,10 @@ crocus_compile_fs(struct crocus_context *ice,
+     */
+    elk_nir_lower_fs_outputs(nir);
+ 
++   if (key->sint8_as_uint_rts | key->sint16_as_uint_rts)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sint_rt_outputs,
++               nir_metadata_control_flow, (void *)key);
++
+    /* lower swizzles before binding table */
+    crocus_lower_swizzles(nir, &key->base.tex);
+    int null_rts = 1;
+diff --git a/src/gallium/drivers/crocus/crocus_screen.h b/src/gallium/drivers/crocus/crocus_screen.h
+index 3b590c6..5b49e7e 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.h
++++ b/src/gallium/drivers/crocus/crocus_screen.h
+@@ -162,7 +162,8 @@ struct crocus_vtable {
+    void (*update_so_strides)(struct crocus_context *ice,
+                              uint16_t *strides);
+ 
+-   uint32_t (*get_so_offset)(struct pipe_stream_output_target *tgt);
++   uint32_t (*get_so_offset)(struct pipe_context *ctx,
++                             struct pipe_stream_output_target *tgt);
+ };
+ 
+ struct crocus_screen {
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 499e6fb..f5e2f05 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -3982,19 +3982,19 @@ struct crocus_stream_output_target {
+ 
+ #if GFX_VER >= 7
+ static uint32_t
+-crocus_get_so_offset(struct pipe_stream_output_target *so)
++crocus_get_so_offset(struct pipe_context *ctx,
++                     struct pipe_stream_output_target *so)
+ {
+    struct crocus_stream_output_target *tgt = (void *)so;
+    struct pipe_transfer *transfer;
+    struct pipe_box box;
+    uint32_t result;
+    u_box_1d(tgt->offset_offset, 4, &box);
+-   void *val = so->context->buffer_map(so->context, &tgt->offset_res->base.b,
+-                                       0, PIPE_MAP_DIRECTLY,
+-                                       &box, &transfer);
++   void *val = ctx->buffer_map(ctx, &tgt->offset_res->base.b,
++                               0, PIPE_MAP_DIRECTLY, &box, &transfer);
+    assert(val);
+    result = *(uint32_t *)val;
+-   so->context->buffer_unmap(so->context, transfer);
++   ctx->buffer_unmap(ctx, transfer);
+ 
+    return result / tgt->stride;
+ }
+@@ -4008,7 +4008,8 @@ compute_vertices_written_so_far(struct crocus_context *ice,
+                                 uint64_t *svbi);
+ 
+ static uint32_t
+-crocus_get_so_offset(struct pipe_stream_output_target *so)
++crocus_get_so_offset(struct pipe_context *ctx,
++                     struct pipe_stream_output_target *so)
+ {
+    struct crocus_stream_output_target *tgt = (void *)so;
+    struct crocus_context *ice = (void *)so->context;
+@@ -4846,6 +4847,23 @@ crocus_populate_fs_key(const struct crocus_context *ice,
+ 
+    key->nr_color_regions = fb->nr_cbufs;
+ 
++#if GFX_VER == 7
++   if (fb->samples > 1) {
++      for (unsigned i = 0; i < fb->nr_cbufs; i++) {
++         const enum pipe_format format = fb->cbufs[i].format;
++         if (!fb->cbufs[i].texture || !util_format_is_pure_sint(format))
++            continue;
++
++         const unsigned bits =
++            util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 0);
++         if (bits == 8)
++            key->sint8_as_uint_rts |= 1u << i;
++         else if (bits == 16)
++            key->sint16_as_uint_rts |= 1u << i;
++      }
++   }
++#endif
++
+    key->alpha_to_coverage = blend->cso.alpha_to_coverage ?
+       ELK_ALWAYS : ELK_NEVER;
+ 
+@@ -5084,6 +5102,23 @@ emit_surface_state(struct crocus_batch *batch,
+ 
+ }
+ 
++static enum isl_format
++sint_to_uint_format(enum isl_format format)
++{
++   switch (format) {
++   case ISL_FORMAT_R8_SINT:             return ISL_FORMAT_R8_UINT;
++   case ISL_FORMAT_R8G8_SINT:           return ISL_FORMAT_R8G8_UINT;
++   case ISL_FORMAT_R8G8B8A8_SINT:       return ISL_FORMAT_R8G8B8A8_UINT;
++   case ISL_FORMAT_R16_SINT:            return ISL_FORMAT_R16_UINT;
++   case ISL_FORMAT_R16G16_SINT:         return ISL_FORMAT_R16G16_UINT;
++   case ISL_FORMAT_R16G16B16A16_SINT:   return ISL_FORMAT_R16G16B16A16_UINT;
++   case ISL_FORMAT_R32_SINT:            return ISL_FORMAT_R32_UINT;
++   case ISL_FORMAT_R32G32_SINT:         return ISL_FORMAT_R32G32_UINT;
++   case ISL_FORMAT_R32G32B32A32_SINT:   return ISL_FORMAT_R32G32B32A32_UINT;
++   default:                             return format;
++   }
++}
++
+ static uint32_t
+ emit_surface(struct crocus_batch *batch,
+              struct crocus_surface *surf,
+@@ -5104,9 +5139,13 @@ emit_surface(struct crocus_batch *batch,
+    if (surf->align_res)
+       res = (struct crocus_resource *)surf->align_res;
+ 
++   struct isl_view rt_view = *view;
++   if (GFX_VER == 7 && surf->surf.samples > 1)
++      rt_view.format = sint_to_uint_format(view->format);
++
+    uint32_t *surf_state = stream_state(batch, isl_dev->ss.size, isl_dev->ss.align, &offset);
+ 
+-   emit_surface_state(batch, res, &surf->surf, adjust_surf, view, true,
++   emit_surface_state(batch, res, &surf->surf, adjust_surf, &rt_view, true,
+                       aux_usage, blend_enable,
+                       write_disables,
+                       surf_state, offset);
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index 984580f..b381f55 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -488,7 +488,9 @@ struct elk_fs_prog_key {
+    bool coherent_fb_fetch:1;
+    bool ignore_sample_mask_out:1;
+ 
+-   uint64_t padding:58;
++   uint64_t sint8_as_uint_rts:8;
++   uint64_t sint16_as_uint_rts:8;
++   uint64_t padding:42;
+ };
+ 
+ struct elk_cs_prog_key {
+diff --git a/src/intel/isl/isl_format.c b/src/intel/isl/isl_format.c
+index a9286f7..418b20f 100644
+--- a/src/intel/isl/isl_format.c
++++ b/src/intel/isl/isl_format.c
+@@ -948,21 +948,6 @@ isl_format_supports_multisampling(const struct intel_device_info *devinfo,
+        * is multisampled.  See also isl_surf_get_hiz_surf().
+        */
+       return devinfo->ver <= 8;
+-   } else if (devinfo->ver == 7 && isl_format_has_sint_channel(format)) {
+-      /* From the Ivy Bridge PRM, Vol4 Part1 p73 ("Number of Multisamples"):
+-       *
+-       *   This field must be set to MULTISAMPLECOUNT_1 for SINT MSRTs when
+-       *   all RT channels are not written
+-       *
+-       * From the Ivy Bridge PRM, Vol4 Part1 p77 ("MCS Enable"):
+-       *
+-       *   This field must be set to 0 for all SINT MSRTs when all RT channels
+-       *   are not written
+-       *
+-       * Disable multisampling support now as we don't handle the case when
+-       * one of the render target channels is disabled.
+-       */
+-      return false;
+    } else if (devinfo->ver < 7 && isl_format_get_layout(format)->bpb > 64) {
+       return false;
+    } else if (isl_format_is_compressed(format)) {
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index dc4c0f4..b441125 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -1100,7 +1100,9 @@ anv_get_image_format_properties(
+                                 VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+        !(image_usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+-       isl_format_supports_multisampling(devinfo, format->planes[0].isl_format)) {
++       isl_format_supports_multisampling(devinfo, format->planes[0].isl_format) &&
++       !(devinfo->ver == 7 &&
++         isl_format_has_sint_channel(format->planes[0].isl_format))) {
+       sampleCounts = isl_device_get_sample_counts(&physical_device->isl_dev);
+       /* Gfx7 doesn't support 8xMSAA with depth/stencil images when their width
+        * is greater than 8192 pixels. */
+-- 
+2.56.1
+

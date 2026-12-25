@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:45:42 +0000
+Subject: [PATCH] ivb-0016
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_draw.c | 150 +++++++++++++++++++++++
+ 1 file changed, 150 insertions(+)
+
+diff --git a/src/gallium/drivers/crocus/crocus_draw.c b/src/gallium/drivers/crocus/crocus_draw.c
+index 849ccbf..3f46530 100644
+--- a/src/gallium/drivers/crocus/crocus_draw.c
++++ b/src/gallium/drivers/crocus/crocus_draw.c
+@@ -425,6 +425,144 @@ crocus_draw_vbo_get_vertex_count(struct pipe_context *ctx,
+    ctx->draw_vbo(ctx, &info, drawid_offset, NULL, &draw, 1);
+ }
+ 
++static uint32_t
++read_index(const uint8_t *src, unsigned size, unsigned i)
++{
++   switch (size) {
++   case 1: return src[i];
++   case 2: return ((const uint16_t *)src)[i];
++   default: return ((const uint32_t *)src)[i];
++   }
++}
++
++static unsigned
++unroll_tristrip(const uint32_t *v, unsigned count, uint32_t *dst)
++{
++   const unsigned num_tris = count >= 3 ? count - 2 : 0;
++
++   for (unsigned i = 0; i < num_tris; i++) {
++      const unsigned odd = i & 1;
++      *dst++ = v[i + odd];
++      *dst++ = v[i + 1 - odd];
++      *dst++ = v[i + 2];
++   }
++
++   return num_tris * 3;
++}
++
++static unsigned
++unroll_tristrip_adjacency(const uint32_t *v, unsigned count, uint32_t *dst)
++{
++   const unsigned num_tris = count >= 6 ? count / 2 - 2 : 0;
++
++   for (unsigned i = 0; i < num_tris; i++) {
++      const uint32_t *t = &v[2 * i];
++      const uint32_t before = i == 0 ? t[1] : t[-2];
++      const uint32_t after = i + 1 == num_tris ? t[5] : t[6];
++
++      if (i & 1) {
++         *dst++ = t[2];
++         *dst++ = before;
++         *dst++ = t[0];
++         *dst++ = t[3];
++         *dst++ = t[4];
++         *dst++ = after;
++      } else {
++         *dst++ = t[0];
++         *dst++ = before;
++         *dst++ = t[2];
++         *dst++ = after;
++         *dst++ = t[4];
++         *dst++ = t[3];
++      }
++   }
++
++   return num_tris * 6;
++}
++
++static void
++draw_tristrip_as_list(struct pipe_context *ctx,
++                      const struct pipe_draw_info *info,
++                      unsigned drawid_offset,
++                      const struct pipe_draw_start_count_bias *draw)
++{
++   const bool adjacency = info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
++   const unsigned in_size = info->index_size;
++   struct pipe_transfer *transfer = NULL;
++   const uint8_t *src = NULL;
++
++   if (draw->count < 3 || draw->count > UINT32_MAX / 12)
++      return;
++
++   uint32_t *v = malloc(draw->count * sizeof(uint32_t));
++   if (!v)
++      return;
++
++   if (in_size) {
++      if (info->has_user_indices) {
++         src = (const uint8_t *)info->index.user + draw->start * in_size;
++      } else {
++         src = pipe_buffer_map_range(ctx, info->index.resource,
++                                     draw->start * in_size,
++                                     draw->count * in_size,
++                                     PIPE_MAP_READ, &transfer);
++      }
++      if (!src) {
++         free(v);
++         return;
++      }
++      for (unsigned i = 0; i < draw->count; i++)
++         v[i] = read_index(src, in_size, i);
++      if (transfer)
++         pipe_buffer_unmap(ctx, transfer);
++   } else {
++      for (unsigned i = 0; i < draw->count; i++)
++         v[i] = draw->start + i;
++   }
++
++   struct pipe_draw_info new_info = *info;
++   new_info.mode = adjacency ? MESA_PRIM_TRIANGLES_ADJACENCY : MESA_PRIM_TRIANGLES;
++   new_info.index_size = 4;
++   new_info.has_user_indices = false;
++   new_info.primitive_restart = false;
++   new_info.index_bounds_valid = false;
++   new_info.index.resource = NULL;
++
++   unsigned offset = 0;
++   uint32_t *dst = NULL;
++   u_upload_alloc_ref(ctx->stream_uploader, 0, draw->count * 12, 4096,
++                      &offset, &new_info.index.resource, (void **)&dst);
++
++   if (dst) {
++      const bool restart = in_size && info->primitive_restart;
++      unsigned count = 0;
++
++      for (unsigned begin = 0, end; begin < draw->count; begin = end + 1) {
++         end = begin;
++         while (end < draw->count && !(restart && v[end] == info->restart_index))
++            end++;
++
++         count += adjacency ?
++            unroll_tristrip_adjacency(v + begin, end - begin, dst + count) :
++            unroll_tristrip(v + begin, end - begin, dst + count);
++      }
++
++      u_upload_unmap(ctx->stream_uploader);
++
++      if (count) {
++         struct pipe_draw_start_count_bias new_draw = {
++            .start = offset / 4,
++            .count = count,
++            .index_bias = in_size ? draw->index_bias : 0,
++         };
++         crocus_draw_vbo(ctx, &new_info, drawid_offset, NULL, &new_draw, 1);
++      }
++   }
++
++   pipe_resource_reference(&new_info.index.resource, NULL);
++   free(v);
++}
++
+ /**
+  * The pipe->draw_vbo() driver hook.  Performs a draw on the GPU.
+  */
+@@ -451,6 +589,18 @@ crocus_draw_vbo(struct pipe_context *ctx,
+    if (!crocus_check_conditional_render(ice))
+       return;
+ 
++   if (screen->devinfo.verx10 == 70 &&
++       (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
++        info->mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) &&
++       ice->shaders.uncompiled[MESA_SHADER_GEOMETRY] &&
++       !(indirect && indirect->count_from_stream_output)) {
++      if (indirect && indirect->buffer)
++         util_draw_indirect(ctx, info, drawid_offset, indirect);
++      else
++         draw_tristrip_as_list(ctx, info, drawid_offset, &draws[0]);
++      return;
++   }
++
+    if (info->primitive_restart && !can_cut_index_handle_prim(ice, info)) {
+       if (screen->devinfo.ver == 7 && can_cut_index_handle_topology(ice, info) &&
+           !(indirect && indirect->buffer)) {
+-- 
+2.56.1
+

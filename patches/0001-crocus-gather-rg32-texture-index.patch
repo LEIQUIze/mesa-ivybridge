@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:58:57 +0000
+Subject: [PATCH] ivb-0001
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_program.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 531740e..8936a30 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -191,8 +191,8 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+             for (int i = 0; i < 4; i++) {
+                unsigned src_comp = GET_SWZ(src_swizzle, i);
+                if (src_comp == SWIZZLE_ONE || src_comp == SWIZZLE_W) {
+-                  key->swizzles[i] &= ~(0x7 << (3 * i));
+-                  key->swizzles[i] |= SWIZZLE_ONE << (3 * i);
++                  key->swizzles[s] &= ~(0x7 << (3 * i));
++                  key->swizzles[s] |= SWIZZLE_ONE << (3 * i);
+                }
+             }
+          }
+-- 
+2.56.1
+

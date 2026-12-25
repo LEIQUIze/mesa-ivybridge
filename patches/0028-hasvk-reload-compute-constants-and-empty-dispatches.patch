@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:01:26 +0000
+Subject: [PATCH] ivb-0028
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 9 +++++++++
+ src/intel/vulkan_hasvk/genX_pipeline.c   | 3 ++-
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 4 +++-
+ 3 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 7d92171..fe96f34 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -4678,6 +4678,9 @@ void genX(CmdDispatchBase)(
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
+ 
++   if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
++      return;
++
+    anv_measure_snapshot(cmd_buffer,
+                         INTEL_SNAPSHOT_COMPUTE,
+                         "compute",
+@@ -4874,6 +4877,12 @@ genX(flush_pipeline_select)(struct anv_cmd_buffer *cmd_buffer,
+    }
+ 
+    cmd_buffer->state.current_pipeline = pipeline;
++
++#if GFX_VER == 7
++   cmd_buffer->state.push_constants_dirty |=
++      pipeline == GPGPU ? VK_SHADER_STAGE_COMPUTE_BIT :
++                          VK_SHADER_STAGE_ALL_GRAPHICS;
++#endif
+ }
+ 
+ void
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index 3046bd4..ac650da 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -892,7 +892,8 @@ emit_cb_state(struct anv_graphics_pipeline *pipeline,
+ 
+       VkFormat att_format = rp->color_attachment_formats[binding->index];
+       bool ignore_logic_op =
+-         vk_format_is_float(att_format) || vk_format_is_srgb(att_format);
++         vk_format_is_float(att_format) || vk_format_is_srgb(att_format) ||
++         (GFX_VER == 7 && !vk_format_is_unorm(att_format));
+ 
+       struct GENX(BLEND_STATE_ENTRY) entry = {
+ #if GFX_VER < 8
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index ef653ab..10eb59e 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -221,7 +221,9 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+ 
+          if (buffer) {
+             ib.BufferStartingAddress = anv_address_add(buffer->address, offset);
+-            ib.BufferEndingAddress   = anv_address_add(buffer->address, buffer->vk.size);
++            ib.BufferEndingAddress   =
++               anv_address_add(buffer->address,
++                               offset + cmd_buffer->state.gfx.index_size - 1);
+          }
+       }
+    }
+-- 
+2.56.1
+

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:17:19 +0000
+Subject: [PATCH] ivb-0010
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_private.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index fdeecd4..ad74bf9 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -2046,6 +2046,8 @@ anv_pipe_flush_bits_for_access_flags(struct anv_device *device,
+           */
+          pipe_bits |= ANV_PIPE_HDC_PIPELINE_FLUSH_BIT;
+          pipe_bits |= ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT;
++         if (device->info->verx10 == 70)
++            pipe_bits |= ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT;
+          break;
+       case VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT:
+          /* We're transitioning a buffer that was previously used as render
+-- 
+2.56.1
+

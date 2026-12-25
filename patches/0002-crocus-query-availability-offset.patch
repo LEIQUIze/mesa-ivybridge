@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:58:57 +0000
+Subject: [PATCH] ivb-0002
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_query.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_query.c b/src/gallium/drivers/crocus/crocus_query.c
+index ee7f4d3..e3aefc9 100644
+--- a/src/gallium/drivers/crocus/crocus_query.c
++++ b/src/gallium/drivers/crocus/crocus_query.c
+@@ -716,7 +716,7 @@ crocus_get_query_result_resource(struct pipe_context *ctx,
+    struct crocus_resource *res = (void *) p_res;
+    struct crocus_bo *query_bo = crocus_resource_bo(q->query_state_ref.res);
+    struct crocus_bo *dst_bo = crocus_resource_bo(p_res);
+-   unsigned snapshots_landed_offset =
++   unsigned snapshots_landed_offset = q->query_state_ref.offset +
+       offsetof(struct crocus_query_snapshots, snapshots_landed);
+ 
+    res->bind_history |= PIPE_BIND_QUERY_BUFFER;
+-- 
+2.56.1
+

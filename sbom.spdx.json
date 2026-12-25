@@ -1,0 +1,43 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "mesa-ivybridge-26.3.2.44-3",
+  "documentNamespace": "https://github.com/LEIQUIze/mesa-ivybridge/sbom/26.3.2.44-3",
+  "creationInfo": {
+    "created": "2026-12-25T00:00:00Z",
+    "creators": ["Person: LEIQUIze"],
+    "comment": "Written by hand. Libraries come from the distribution, in whatever version it ships."
+  },
+  "documentDescribes": ["SPDXRef-mesa-ivybridge"],
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-mesa-ivybridge",
+      "name": "mesa-ivybridge",
+      "versionInfo": "26.3.2.44-3",
+      "supplier": "Person: LEIQUIze",
+      "downloadLocation": "git+https://github.com/LEIQUIze/mesa-ivybridge.git",
+      "filesAnalyzed": false,
+      "licenseDeclared": "MIT AND GPL-3.0-or-later",
+      "licenseConcluded": "MIT AND GPL-3.0-or-later",
+      "licenseComments": "MIT: the patches and packaging/arch/older-glibc.h. GPL-3.0-or-later: tools, tests and documentation.",
+      "copyrightText": "Copyright (C) 2026 LEIQUIze, to the extent that copyright subsists. The patches contain pieces of Mesa, copyright of its authors."
+    },
+    {
+      "SPDXID": "SPDXRef-mesa",
+      "name": "mesa",
+      "versionInfo": "26.3.2",
+      "supplier": "Organization: Mesa",
+      "downloadLocation": "https://archive.mesa3d.org/mesa-26.3.2.tar.xz",
+      "filesAnalyzed": false,
+      "checksums": [{ "algorithm": "SHA256", "checksumValue": "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d" }],
+      "licenseDeclared": "MIT AND BSD-3-Clause AND SGI-B-2.0",
+      "licenseConcluded": "NOASSERTION",
+      "copyrightText": "NOASSERTION"
+    }
+  ],
+  "relationships": [
+    { "spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-mesa-ivybridge" },
+    { "spdxElementId": "SPDXRef-mesa-ivybridge", "relationshipType": "PATCH_FOR", "relatedSpdxElement": "SPDXRef-mesa" }
+  ]
+}

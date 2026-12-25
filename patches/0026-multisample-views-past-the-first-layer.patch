@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:42:53 +0000
+Subject: [PATCH] ivb-0026
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_program.c   | 61 ++++++++++++++++++
+ src/gallium/drivers/crocus/crocus_state.c     |  6 ++
+ src/intel/blorp/blorp.c                       |  3 +-
+ src/intel/blorp/blorp_blit.c                  |  2 +-
+ src/intel/compiler/elk/elk_compiler.h         |  2 +
+ src/intel/vulkan_hasvk/anv_descriptor_set.c   |  6 ++
+ src/intel/vulkan_hasvk/anv_image.c            |  7 +++
+ .../anv_nir_apply_pipeline_layout.c           | 63 ++++++++++++++++++-
+ src/intel/vulkan_hasvk/anv_private.h          |  3 +-
+ 9 files changed, 147 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index ece074b..ae46d3c 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -66,6 +66,7 @@ crocus_sanitize_tex_key(struct elk_sampler_prog_key_data *key)
+    for (unsigned s = 0; s < ELK_MAX_SAMPLERS; s++) {
+       key->swizzles[s] = SWIZZLE_NOOP;
+       key->gfx6_gather_wa[s] = 0;
++      key->ms_base_layer[s] = 0;
+    }
+ }
+ 
+@@ -200,6 +201,9 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+       if (devinfo->verx10 < 75) {
+          key->swizzles[s] = crocus_get_texture_swizzle(ice, texture);
+       }
++      if (devinfo->verx10 == 70 && texture->res->base.b.nr_samples > 1) {
++         key->ms_base_layer[s] = texture->base.u.tex.first_layer;
++      }
+ 
+       screen->vtbl.fill_clamp_mask(ice->state.shaders[stage].samplers[s], s, key->gl_clamp_mask);
+ 
+@@ -288,6 +292,57 @@ crocus_lower_swizzles(struct nir_shader *nir,
+       nir_lower_tex(nir, &tex_options);
+ }
+ 
++static bool
++lower_ms_base_layer(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   const struct elk_sampler_prog_key_data *key_tex = data;
++
++   const bool is_size = tex->op == nir_texop_txs && tex->is_array &&
++                        tex->sampler_dim == GLSL_SAMPLER_DIM_MS;
++   if (tex->op != nir_texop_txf_ms && !is_size)
++      return false;
++
++   const unsigned base = key_tex->ms_base_layer[tex->texture_index];
++   if (base == 0)
++      return false;
++
++   if (is_size) {
++      b->cursor = nir_after_instr(&tex->instr);
++      nir_def *layers = nir_iadd_imm(b, nir_channel(b, &tex->def, 2),
++                                     -(int)base);
++      nir_def *size = nir_vector_insert_imm(b, &tex->def, layers, 2);
++      nir_def_rewrite_uses_after(&tex->def, size);
++      return true;
++   }
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   assert(coord_idx >= 0);
++   nir_def *coord = tex->src[coord_idx].src.ssa;
++
++   nir_def *layer = nir_imm_int(b, base);
++   if (tex->is_array) {
++      nir_def *index = nir_channel(b, coord, 2);
++      layer = nir_umax(b, nir_iadd_imm(b, index, base), index);
++   }
++
++   nir_src_rewrite(&tex->src[coord_idx].src,
++                   nir_vec3(b, nir_channel(b, coord, 0),
++                               nir_channel(b, coord, 1), layer));
++   tex->coord_components = 3;
++   tex->is_array = true;
++   return true;
++}
++
++static void
++crocus_lower_ms_base_layer(struct nir_shader *nir,
++                           const struct elk_sampler_prog_key_data *key_tex)
++{
++   nir_shader_tex_pass(nir, lower_ms_base_layer, nir_metadata_control_flow,
++                       (void *)key_tex);
++}
++
+ static unsigned
+ get_new_program_id(struct crocus_screen *screen)
+ {
+@@ -1290,6 +1345,7 @@ crocus_compile_vs(struct crocus_context *ice,
+                          &num_system_values, &num_cbufs);
+ 
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+ 
+    if (devinfo->ver <= 5 &&
+        !(nir->info.inputs_read & BITFIELD64_BIT(VERT_ATTRIB_EDGEFLAG)))
+@@ -1509,6 +1565,7 @@ crocus_compile_tcs(struct crocus_context *ice,
+                          &num_system_values, &num_cbufs);
+ 
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+                               false, &key->base.tex);
+@@ -1648,6 +1705,7 @@ crocus_compile_tes(struct crocus_context *ice,
+    crocus_setup_uniforms(devinfo, mem_ctx, nir, prog_data, &system_values,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+@@ -1792,6 +1850,7 @@ crocus_compile_gs(struct crocus_context *ice,
+    crocus_setup_uniforms(devinfo, mem_ctx, nir, prog_data, &system_values,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+@@ -1966,6 +2025,7 @@ crocus_compile_fs(struct crocus_context *ice,
+ 
+    /* lower swizzles before binding table */
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+    int null_rts = 1;
+ 
+    struct crocus_binding_table bt;
+@@ -2664,6 +2724,7 @@ crocus_compile_cs(struct crocus_context *ice,
+    crocus_setup_uniforms(devinfo, mem_ctx, nir, prog_data, &system_values,
+                          &num_system_values, &num_cbufs);
+    crocus_lower_swizzles(nir, &key->base.tex);
++   crocus_lower_ms_base_layer(nir, &key->base.tex);
+    struct crocus_binding_table bt;
+    crocus_setup_binding_table(devinfo, nir, &bt, /* num_render_targets */ 0,
+                               num_system_values, num_cbufs,
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index e8cbd69..99d2c80 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -2789,6 +2789,12 @@ crocus_create_sampler_view(struct pipe_context *ctx,
+       isv->view.base_array_layer = tmpl->u.tex.first_layer;
+       isv->view.array_len =
+          tmpl->u.tex.last_layer - tmpl->u.tex.first_layer + 1;
++#if GFX_VERx10 == 70
++      if (tex->nr_samples > 1) {
++         isv->view.base_array_layer = 0;
++         isv->view.array_len = tmpl->u.tex.last_layer + 1;
++      }
++#endif
+    }
+ #if GFX_VER >= 6
+    /* just create a second view struct for texture gather just in case */
+diff --git a/src/intel/blorp/blorp.c b/src/intel/blorp/blorp.c
+index d7965ab..936846f 100644
+--- a/src/intel/blorp/blorp.c
++++ b/src/intel/blorp/blorp.c
+@@ -210,7 +210,8 @@ blorp_surface_info_init(struct blorp_batch *batch,
+ 
+    if (!is_dest &&
+        (info->surf.dim == ISL_SURF_DIM_3D ||
+-        info->surf.msaa_layout == ISL_MSAA_LAYOUT_ARRAY)) {
++        info->surf.msaa_layout == ISL_MSAA_LAYOUT_ARRAY ||
++        (blorp->isl_dev->info->verx10 == 70 && info->surf.samples > 1))) {
+       /* 3-D textures don't support base_array layer and neither do 2-D
+        * multisampled textures on IVB so we need to pass it through the
+        * sampler in those cases.  These are also two cases where we are
+diff --git a/src/intel/blorp/blorp_blit.c b/src/intel/blorp/blorp_blit.c
+index 7be2333..c5d5427 100644
+--- a/src/intel/blorp/blorp_blit.c
++++ b/src/intel/blorp/blorp_blit.c
+@@ -1913,7 +1913,7 @@ blorp_surf_convert_to_single_slice(const struct isl_device *isl_dev,
+    if (info->surf.dim == ISL_SURF_DIM_3D)
+       z = info->view.base_array_layer + info->z_offset;
+    else
+-      layer = info->view.base_array_layer;
++      layer = info->view.base_array_layer + info->z_offset;
+ 
+    uint64_t offset_B;
+    isl_surf_get_image_surf(isl_dev, &info->surf,
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index 0488d57..0006b6e 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -190,6 +190,8 @@ struct elk_sampler_prog_key_data {
+     * For Sandybridge, which shader w/a we need for gather quirks.
+     */
+    enum elk_gfx6_gather_sampler_wa gfx6_gather_wa[ELK_MAX_SAMPLERS];
++
++   uint16_t ms_base_layer[ELK_MAX_SAMPLERS];
+ };
+ 
+ enum elk_robustness_flags {
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index fbe0b32..5ddbc7b 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -113,6 +113,10 @@ anv_descriptor_data_for_type(const struct anv_physical_device *device,
+         type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
+       data |= ANV_DESCRIPTOR_TEXTURE_SWIZZLE;
+ 
++   if (device->info.verx10 == 70 &&
++       type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
++      data |= ANV_DESCRIPTOR_TEXTURE_SWIZZLE;
++
+    return data;
+ }
+ 
+@@ -1475,6 +1479,8 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
+                (uint8_t)image_view->planes[p].isl.swizzle.b,
+                (uint8_t)image_view->planes[p].isl.swizzle.a,
+             },
++            .ms_base_layer = image_view->image->vk.samples > 1 ?
++                             image_view->vk.base_array_layer : 0,
+          };
+       }
+       memcpy(desc_map, desc_data,
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index e731878..bd21f6b 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2261,6 +2261,13 @@ anv_image_fill_surface_state(struct anv_device *device,
+    if (device->info->verx10 == 70)
+       view.swizzle = ISL_SWIZZLE_IDENTITY;
+ 
++   if (device->info->verx10 == 70 &&
++       (view_usage & ISL_SURF_USAGE_TEXTURE_BIT) &&
++       image->vk.samples > 1) {
++      view.array_len += view.base_array_layer;
++      view.base_array_layer = 0;
++   }
++
+    /* If this is a HiZ buffer we can sample from with a programmable clear
+     * value (SKL+), define the clear value to the optimal constant.
+     */
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 705d3dd..471f1e5 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1124,7 +1124,8 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    const struct anv_descriptor_set_binding_layout *bind_layout =
+       &state->layout->set[set].layout->binding[binding];
+ 
+-   if ((bind_layout->data & ANV_DESCRIPTOR_TEXTURE_SWIZZLE) == 0)
++   if ((bind_layout->data & ANV_DESCRIPTOR_TEXTURE_SWIZZLE) == 0 ||
++       bind_layout->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+       return;
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+@@ -1194,6 +1195,62 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    nir_def_replace(placeholder, result);
+ }
+ 
++static void
++lower_gfx7_ms_base_layer(nir_builder *b, nir_tex_instr *tex, unsigned plane,
++                         struct apply_pipeline_layout_state *state)
++{
++   assert(state->pdevice->info.verx10 == 70);
++
++   const bool is_size = tex->op == nir_texop_txs && tex->is_array &&
++                        tex->sampler_dim == GLSL_SAMPLER_DIM_MS;
++   if (tex->op != nir_texop_txf_ms && !is_size)
++      return;
++
++   int deref_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   assert(deref_src_idx >= 0);
++
++   nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src_idx].src);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   const struct anv_descriptor_set_binding_layout *bind_layout =
++      &state->layout->set[var->data.descriptor_set].layout->
++         binding[var->data.binding];
++
++   if ((bind_layout->data & ANV_DESCRIPTOR_TEXTURE_SWIZZLE) == 0)
++      return;
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   const unsigned offset =
++      plane * sizeof(struct anv_texture_swizzle_descriptor) +
++      offsetof(struct anv_texture_swizzle_descriptor, ms_base_layer);
++   nir_def *base =
++      build_load_var_deref_descriptor_mem(b, deref, offset, 1, 32, state);
++
++   if (is_size) {
++      b->cursor = nir_after_instr(&tex->instr);
++      nir_def *layers = nir_isub(b, nir_channel(b, &tex->def, 2), base);
++      nir_def *size = nir_vector_insert_imm(b, &tex->def, layers, 2);
++      nir_def_rewrite_uses_after(&tex->def, size);
++      return;
++   }
++
++   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   assert(coord_idx >= 0);
++   nir_def *coord = tex->src[coord_idx].src.ssa;
++
++   nir_def *layer = base;
++   if (tex->is_array) {
++      nir_def *index = nir_channel(b, coord, 2);
++      layer = nir_umax(b, nir_iadd(b, index, base), index);
++   }
++
++   nir_src_rewrite(&tex->src[coord_idx].src,
++                   nir_vec3(b, nir_channel(b, coord, 0),
++                               nir_channel(b, coord, 1), layer));
++   tex->coord_components = 3;
++   tex->is_array = true;
++}
++
+ static bool
+ guard_gfx7_null_image(nir_builder *b, nir_intrinsic_instr *intrin,
+                       void *_state)
+@@ -1316,8 +1373,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    /* On Ivy Bridge and Bay Trail, we have to swizzle in the shader.  Do this
+     * before we lower the derefs away so we can still find the descriptor.
+     */
+-   if (state->pdevice->info.verx10 == 70)
++   if (state->pdevice->info.verx10 == 70) {
+       lower_gfx7_tex_swizzle(b, tex, plane, state);
++      lower_gfx7_ms_base_layer(b, tex, plane, state);
++   }
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 2e279d2..c5939aa 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1555,8 +1555,7 @@ struct anv_texture_swizzle_descriptor {
+     */
+    uint8_t swizzle[4];
+ 
+-   /** Unused padding to ensure the struct is a multiple of 64 bits */
+-   uint32_t _pad;
++   uint32_t ms_base_layer;
+ };
+ 
+ /** Struct representing a storage image descriptor */
+-- 
+2.56.1
+

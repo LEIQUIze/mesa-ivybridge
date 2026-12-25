@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:53:15 +0000
+Subject: [PATCH] ivb-0023
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_formats.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index b441125..e0febf8 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -628,7 +628,9 @@ anv_get_image_format_features2(const struct intel_device_info *devinfo,
+     * straight-up not to render to such a surface.
+     */
+    if (isl_format_supports_rendering(devinfo, plane_format.isl_format) &&
+-       plane_format.swizzle.a == ISL_CHANNEL_SELECT_ALPHA) {
++       plane_format.swizzle.a == ISL_CHANNEL_SELECT_ALPHA &&
++       (devinfo->verx10 != 70 ||
++        isl_swizzle_is_identity(plane_format.swizzle))) {
+       flags |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+ 
+       /* While we can render to swizzled formats, they don't blend correctly
+-- 
+2.56.1
+

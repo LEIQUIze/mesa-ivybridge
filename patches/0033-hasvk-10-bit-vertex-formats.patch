@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:40:31 +0000
+Subject: [PATCH] ivb-0033
+
+Generated-by: LLM
+---
+ .../elk/elk_nir_attribute_workarounds.c       | 16 ++++-
+ src/intel/vulkan_hasvk/anv_formats.c          | 58 ++++++++++++++++++-
+ src/intel/vulkan_hasvk/anv_pipeline.c         | 11 +++-
+ src/intel/vulkan_hasvk/anv_private.h          |  4 ++
+ src/intel/vulkan_hasvk/genX_pipeline.c        |  1 +
+ 5 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_nir_attribute_workarounds.c b/src/intel/compiler/elk/elk_nir_attribute_workarounds.c
+index f1b5bc3..c81106d 100644
+--- a/src/intel/compiler/elk/elk_nir_attribute_workarounds.c
++++ b/src/intel/compiler/elk/elk_nir_attribute_workarounds.c
+@@ -28,9 +28,18 @@ apply_attr_wa_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+    if (wa_flags == 0)
+       return false;
+ 
+-   b->cursor = nir_after_instr(instr);
++   const unsigned first = nir_intrinsic_component(intrin);
++   const unsigned count = intrin->def.num_components;
++   assert(intrin->def.bit_size == 32 && first + count <= 4);
+ 
+-   nir_def *val = &intrin->def;
++   b->cursor = nir_before_instr(instr);
++
++   nir_def *val =
++      nir_load_input(b, 4, 32, intrin->src[0].ssa,
++                     .base = nir_intrinsic_base(intrin),
++                     .range = nir_intrinsic_range(intrin),
++                     .dest_type = nir_intrinsic_dest_type(intrin),
++                     .io_semantics = nir_intrinsic_io_semantics(intrin));
+ 
+    /* Do GL_FIXED rescaling for GLES2.0.  Our GL_FIXED attributes
+     * come in as floating point conversions of the integer values.
+@@ -97,7 +106,8 @@ apply_attr_wa_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+                                             : nir_u2f32(b, val);
+    }
+ 
+-   nir_def_rewrite_uses_after(&intrin->def, val);
++   nir_def_replace(&intrin->def,
++                   nir_channels(b, val, nir_component_mask(count) << first));
+ 
+    return true;
+ }
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index e0febf8..83afb44 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -800,6 +800,60 @@ anv_get_image_format_features2(const struct intel_device_info *devinfo,
+    return flags;
+ }
+ 
++uint8_t
++anv_lower_vertex_format(const struct intel_device_info *devinfo,
++                        enum isl_format *format)
++{
++   uint8_t flags;
++
++   if (isl_format_supports_vertex_fetch(devinfo, *format))
++      return 0;
++
++   switch (*format) {
++   case ISL_FORMAT_R10G10B10A2_SNORM:
++   case ISL_FORMAT_B10G10R10A2_SNORM:
++      flags = ELK_ATTRIB_WA_SIGN | ELK_ATTRIB_WA_NORMALIZE;
++      break;
++   case ISL_FORMAT_R10G10B10A2_USCALED:
++   case ISL_FORMAT_B10G10R10A2_USCALED:
++      flags = ELK_ATTRIB_WA_SCALE;
++      break;
++   case ISL_FORMAT_R10G10B10A2_SSCALED:
++   case ISL_FORMAT_B10G10R10A2_SSCALED:
++      flags = ELK_ATTRIB_WA_SIGN | ELK_ATTRIB_WA_SCALE;
++      break;
++   case ISL_FORMAT_R10G10B10A2_SINT:
++   case ISL_FORMAT_B10G10R10A2_SINT:
++      flags = ELK_ATTRIB_WA_SIGN;
++      break;
++   case ISL_FORMAT_B10G10R10A2_UNORM:
++      flags = ELK_ATTRIB_WA_NORMALIZE;
++      break;
++   case ISL_FORMAT_B10G10R10A2_UINT:
++      flags = 0;
++      break;
++   default:
++      return 0;
++   }
++
++   switch (*format) {
++   case ISL_FORMAT_B10G10R10A2_SNORM:
++   case ISL_FORMAT_B10G10R10A2_USCALED:
++   case ISL_FORMAT_B10G10R10A2_SSCALED:
++   case ISL_FORMAT_B10G10R10A2_SINT:
++   case ISL_FORMAT_B10G10R10A2_UNORM:
++   case ISL_FORMAT_B10G10R10A2_UINT:
++      flags |= ELK_ATTRIB_WA_BGRA;
++      break;
++   default:
++      break;
++   }
++
++   *format = ISL_FORMAT_R10G10B10A2_UINT;
++
++   return flags;
++}
++
+ static VkFormatFeatureFlags2
+ get_buffer_format_features2(const struct intel_device_info *devinfo,
+                             VkFormat vk_format,
+@@ -828,7 +882,9 @@ get_buffer_format_features2(const struct intel_device_info *devinfo,
+        !isl_format_is_compressed(isl_format))
+       flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+ 
+-   if (isl_format_supports_vertex_fetch(devinfo, isl_format))
++   enum isl_format vbo_format = isl_format;
++   if (isl_format_supports_vertex_fetch(devinfo, isl_format) ||
++       anv_lower_vertex_format(devinfo, &vbo_format))
+       flags |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+ 
+    if (isl_is_storage_image_format(devinfo, isl_format))
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 7d157fe..171f834 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -222,13 +222,21 @@ populate_base_prog_key(const struct anv_device *device,
+ static void
+ populate_vs_prog_key(const struct anv_device *device,
+                      enum elk_robustness_flags robust_flags,
++                     const struct vk_vertex_input_state *vi,
+                      struct elk_vs_prog_key *key)
+ {
+    memset(key, 0, sizeof(*key));
+ 
+    populate_base_prog_key(device, robust_flags, &key->base);
+ 
+-   /* XXX: Handle vertex input work-arounds */
++   if (vi) {
++      u_foreach_bit(a, vi->attributes_valid) {
++         enum isl_format format =
++            anv_get_format(vi->attributes[a].format)->planes[0].isl_format;
++         key->gl_attrib_wa_flags[VERT_ATTRIB_GENERIC0 + a] =
++            anv_lower_vertex_format(device->info, &format);
++      }
++   }
+ 
+    /* XXX: Handle sampler_prog_key */
+ }
+@@ -1056,6 +1064,7 @@ anv_graphics_pipeline_init_keys(struct anv_graphics_pipeline *pipeline,
+       case MESA_SHADER_VERTEX:
+          populate_vs_prog_key(device,
+                               robust_flags,
++                              state->vi,
+                               &stages[s].key.vs);
+          break;
+       case MESA_SHADER_TESS_CTRL:
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index c1e6d87..a342ccb 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -3027,6 +3027,10 @@ anv_aspect_to_plane(VkImageAspectFlags all_aspects,
+ const struct anv_format *
+ anv_get_format(VkFormat format);
+ 
++uint8_t
++anv_lower_vertex_format(const struct intel_device_info *devinfo,
++                        enum isl_format *format);
++
+ static inline uint32_t
+ anv_get_format_planes(VkFormat vk_format)
+ {
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index 072f86e..cd0fe8e 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -153,6 +153,7 @@ emit_vertex_input(struct anv_graphics_pipeline *pipeline,
+       enum isl_format format =
+          anv_get_format(vi->attributes[a].format)->planes[0].isl_format;
+       assume(format < ISL_NUM_FORMATS);
++      anv_lower_vertex_format(pipeline->base.device->info, &format);
+ 
+       uint32_t binding = vi->attributes[a].binding;
+       assert(binding < MAX_VBS);
+-- 
+2.56.1
+

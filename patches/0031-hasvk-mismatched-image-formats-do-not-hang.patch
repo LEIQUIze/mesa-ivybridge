@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:13:00 +0000
+Subject: [PATCH] ivb-0031
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_image.c                     |  5 +++++
+ src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c |  5 +++++
+ src/intel/vulkan_hasvk/anv_private.h                   |  6 ++++++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c               | 10 ++++++++--
+ 4 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index bfc9979..a4fffa3 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2538,6 +2538,10 @@ anv_CreateImageView(VkDevice _device,
+                                       &iview->planes[vplane].storage_surface_state,
+                                       NULL);
+ 
++         iview->planes[vplane].lowered_storage_is_raw =
++            !isl_has_matching_typed_storage_image_format(device->info,
++                                                         format.isl_format);
++
+          if (isl_is_storage_image_format(device->info, format.isl_format)) {
+             iview->planes[vplane].lowered_storage_surface_state.state =
+                alloc_surface_state(device);
+@@ -2672,6 +2676,7 @@ anv_CreateBufferView(VkDevice _device,
+                                                      format.isl_format) ?
+          isl_lower_storage_image_format(device->info, format.isl_format) :
+          ISL_FORMAT_RAW;
++      view->lowered_storage_is_raw = lowered_format == ISL_FORMAT_RAW;
+ 
+       /* If we lower the format, we should ensure either they both match in
+        * bits per channel or that there is no swizzle because we can't use
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 541d521..5d41513 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1809,6 +1809,11 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+          pipe_binding[i].lowered_storage_surface =
+             image_binding_needs_lowered_surface(var);
++         pipe_binding[i].typed_storage_read =
++            pdevice->info.verx10 == 70 &&
++            image_binding_needs_lowered_surface(var) &&
++            isl_has_matching_typed_storage_image_format(&pdevice->info,
++               isl_format_for_pipe_format(var->data.image.format));
+          pipe_binding[i].sampled_storage_surface =
+             anv_stage_samples_storage_images(pdevice, shader->info.stage);
+       }
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 952a044..c1e6d87 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1775,6 +1775,8 @@ struct anv_buffer_view {
+    struct anv_state storage_surface_state;
+    struct anv_state lowered_storage_surface_state;
+ 
++   bool lowered_storage_is_raw;
++
+    struct isl_image_param lowered_storage_image_param;
+ };
+ 
+@@ -1917,6 +1919,8 @@ struct anv_pipeline_binding {
+ 
+    uint8_t sampled_storage_surface;
+ 
++   uint8_t typed_storage_read;
++
+    uint8_t ubo_block_surface;
+ };
+ 
+@@ -3515,6 +3519,8 @@ struct anv_image_view {
+ 
+       struct anv_surface_state sampled_storage_surface_state;
+ 
++      bool lowered_storage_is_raw;
++
+       struct isl_image_param lowered_storage_image_param;
+    } planes[3];
+ };
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 964f102..9ad90e5 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2325,7 +2325,10 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          }
+ 
+          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+-            if (desc->image_view) {
++            if (desc->image_view &&
++                !(binding->typed_storage_read &&
++                  !binding->sampled_storage_surface &&
++                  desc->image_view->planes[binding->plane].lowered_storage_is_raw)) {
+                struct anv_surface_state sstate =
+                   binding->sampled_storage_surface
+                   ? desc->image_view->planes[binding->plane].sampled_storage_surface_state
+@@ -2438,7 +2441,10 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          }
+ 
+          case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+-            if (desc->buffer_view) {
++            if (desc->buffer_view &&
++                !(binding->typed_storage_read &&
++                  !binding->sampled_storage_surface &&
++                  desc->buffer_view->lowered_storage_is_raw)) {
+                surface_state = binding->sampled_storage_surface
+                   ? desc->buffer_view->surface_state
+                   : binding->lowered_storage_surface
+-- 
+2.56.1
+

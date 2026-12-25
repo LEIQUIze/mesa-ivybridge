@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:53:56 +0000
+Subject: [PATCH] ivb-0024
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_context.c   |  2 ++
+ src/gallium/drivers/crocus/crocus_context.h   |  2 ++
+ src/gallium/drivers/crocus/crocus_program.c   | 24 +++++++++++++----
+ src/gallium/drivers/crocus/crocus_state.c     | 26 ++++++++++++++++++-
+ src/intel/vulkan_hasvk/anv_device.c           |  3 ++-
+ .../anv_nir_apply_pipeline_layout.c           | 19 +++++++++++---
+ .../anv_nir_compute_push_layout.c             | 12 ++-------
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      | 26 +------------------
+ src/intel/vulkan_hasvk/genX_state.c           |  7 +++++
+ 9 files changed, 76 insertions(+), 45 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.c b/src/gallium/drivers/crocus/crocus_context.c
+index 128f1cf..23d3abe 100644
+--- a/src/gallium/drivers/crocus/crocus_context.c
++++ b/src/gallium/drivers/crocus/crocus_context.c
+@@ -64,6 +64,8 @@ crocus_init_identifier_bo(struct crocus_context *ice)
+    ice->workaround_bo->kflags |= EXEC_OBJECT_CAPTURE;
+    ice->workaround_offset = align(
+       intel_debug_write_identifiers(bo_map, 4096, "Crocus"), 32);
++   memset((char *)bo_map + CROCUS_ZERO_PUSH_OFFSET, 0,
++          4096 - CROCUS_ZERO_PUSH_OFFSET);
+ 
+    crocus_bo_unmap(ice->workaround_bo);
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index 6a7ebb2..1ef5b41 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -347,6 +347,8 @@ enum {
+    CROCUS_SURFACE_NOT_USED = 0xa0a0a0a0,
+ };
+ 
++#define CROCUS_ZERO_PUSH_OFFSET 2048
++
+ struct crocus_binding_table {
+    uint32_t size_bytes;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index d11c214..ece074b 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -87,6 +87,20 @@ static inline bool can_push_ubo(const struct intel_device_info *devinfo)
+    return devinfo->ver != 6;
+ }
+ 
++static void
++crocus_analyze_ubo_ranges(const struct crocus_context *ice,
++                          const struct elk_compiler *compiler,
++                          nir_shader *nir,
++                          struct elk_stage_prog_data *prog_data)
++{
++   elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++
++   if (ice->ubo_block_surfaces) {
++      memset(&prog_data->ubo_ranges[2], 0,
++             2 * sizeof(prog_data->ubo_ranges[0]));
++   }
++}
++
+ static uint8_t
+ gfx6_gather_workaround(enum pipe_format pformat)
+ {
+@@ -1287,7 +1301,7 @@ crocus_compile_vs(struct crocus_context *ice,
+                               false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+-      elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++      crocus_analyze_ubo_ranges(ice, compiler, nir, prog_data);
+ 
+    uint64_t outputs_written =
+       crocus_vs_outputs_written(ice, key, nir->info.outputs_written);
+@@ -1499,7 +1513,7 @@ crocus_compile_tcs(struct crocus_context *ice,
+                               num_system_values, num_cbufs,
+                               false, &key->base.tex);
+    if (can_push_ubo(devinfo))
+-      elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++      crocus_analyze_ubo_ranges(ice, compiler, nir, prog_data);
+ 
+    struct elk_tcs_prog_key key_clean = *key;
+    crocus_sanitize_tex_key(&key_clean.base.tex);
+@@ -1640,7 +1654,7 @@ crocus_compile_tes(struct crocus_context *ice,
+                               false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+-      elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++      crocus_analyze_ubo_ranges(ice, compiler, nir, prog_data);
+ 
+    struct intel_vue_map input_vue_map;
+    elk_compute_tess_vue_map(&input_vue_map, key->inputs_read,
+@@ -1784,7 +1798,7 @@ crocus_compile_gs(struct crocus_context *ice,
+                               false, &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+-      elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++      crocus_analyze_ubo_ranges(ice, compiler, nir, prog_data);
+ 
+    elk_compute_vue_map(devinfo,
+                        &vue_prog_data->vue_map, nir->info.outputs_written,
+@@ -1962,7 +1976,7 @@ crocus_compile_fs(struct crocus_context *ice,
+                               &key->base.tex);
+ 
+    if (can_push_ubo(devinfo))
+-      elk_nir_analyze_ubo_ranges(compiler, nir, prog_data->ubo_ranges);
++      crocus_analyze_ubo_ranges(ice, compiler, nir, prog_data);
+ 
+    struct elk_fs_prog_key key_clean = *key;
+    crocus_sanitize_tex_key(&key_clean.base.tex);
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 95c891b..e8cbd69 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -5792,14 +5792,37 @@ setup_constant_buffers(struct crocus_context *ice,
+ 
+       /* Range block is a binding table index, map back to UBO index. */
+       unsigned block_index = crocus_bti_to_group_index(
+-         &shader->bt, CROCUS_SURFACE_GROUP_UBO, range->block);
++         &shader->bt, CROCUS_SURFACE_GROUP_UBO,
++         range->block & ~ELK_UBO_HAS_BLOCK_SURFACE);
+       assert(block_index != CROCUS_SURFACE_NOT_USED);
++      if (shader->bt.ubo_block_surfaces)
++         block_index /= 2;
+ 
+       struct pipe_constant_buffer *cbuf = &shs->constbufs[block_index];
+       struct crocus_resource *res = (void *) cbuf->buffer;
+ 
+       assert(cbuf->buffer_offset % 32 == 0);
+ 
++      if (ice->ubo_block_surfaces && res) {
++         const unsigned regs = DIV_ROUND_UP(cbuf->buffer_size, 32);
++         const unsigned valid =
++            regs > range->start ? MIN2(regs - range->start, range->length) : 0;
++
++         if (valid < range->length) {
++            if (valid > 0) {
++               push_bos->buffers[n].length = valid;
++               push_bos->buffers[n].addr =
++                  ro_bo(res->bo, range->start * 32 + cbuf->buffer_offset);
++               n++;
++            }
++            push_bos->buffers[n].length = range->length - valid;
++            push_bos->buffers[n].addr =
++               ro_bo(ice->workaround_bo, CROCUS_ZERO_PUSH_OFFSET);
++            n++;
++            continue;
++         }
++      }
++
+       push_bos->buffers[n].length = range->length;
+       push_bos->buffers[n].addr =
+          res ? ro_bo(res->bo, range->start * 32 + cbuf->buffer_offset)
+@@ -5815,6 +5838,7 @@ setup_constant_buffers(struct crocus_context *ice,
+     */
+    assert(push_range_sum <= 64);
+ 
++   assert(n <= 4);
+    push_bos->buffer_count = n;
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 74967d0..88e03eb 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1816,7 +1816,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    device->compiler->shader_debug_log = compiler_debug_log;
+    device->compiler->shader_perf_log = compiler_perf_log;
+    device->compiler->constant_buffer_0_is_relative =
+-      device->info.ver < 8 || !device->info.has_context_isolation;
++      device->info.verx10 != 70 &&
++      (device->info.ver < 8 || !device->info.has_context_isolation);
+    device->compiler->supports_shader_constants = true;
+    device->compiler->limit_trig_input_range = true;
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 7126915..e36f475 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1135,8 +1135,18 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+       build_load_var_deref_descriptor_mem(b, deref, plane_offset,
+                                           1, 32, state);
+ 
++   const uint32_t identity = ISL_CHANNEL_SELECT_RED |
++                             ISL_CHANNEL_SELECT_GREEN << 8 |
++                             ISL_CHANNEL_SELECT_BLUE << 16 |
++                             (uint32_t)ISL_CHANNEL_SELECT_ALPHA << 24;
++
+    b->cursor = nir_after_instr(&tex->instr);
+ 
++   nir_def *placeholder = nir_undef(b, 4, 32);
++   nir_def_rewrite_uses(&tex->def, placeholder);
++
++   nir_push_if(b, nir_ine_imm(b, swiz, identity));
++
+    assert(tex->def.bit_size == 32);
+    assert(tex->def.num_components == 4);
+ 
+@@ -1163,8 +1173,10 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    }
+    nir_def *swiz_tex_res = nir_vec(b, swiz_comps, 4);
+ 
+-   /* Rewrite uses before we insert so we don't rewrite this use */
+-   nir_def_rewrite_uses_after(&tex->def, swiz_tex_res);
++   nir_pop_if(b, NULL);
++   nir_def *result = nir_if_phi(b, swiz_tex_res, &tex->def);
++
++   nir_def_replace(placeholder, result);
+ }
+ 
+ static bool
+@@ -1707,7 +1719,8 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    }
+ 
+    nir_shader_instructions_pass(shader, apply_pipeline_layout,
+-                                nir_metadata_control_flow,
++                                pdevice->info.verx10 == 70 ?
++                                nir_metadata_none : nir_metadata_control_flow,
+                                 &state);
+ 
+    ralloc_free(mem_ctx);
+diff --git a/src/intel/vulkan_hasvk/anv_nir_compute_push_layout.c b/src/intel/vulkan_hasvk/anv_nir_compute_push_layout.c
+index 1eceff8..ccda3c7 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_compute_push_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_compute_push_layout.c
+@@ -73,7 +73,6 @@ anv_nir_compute_push_layout(nir_shader *nir,
+    const bool has_push_intrinsic = push_start <= push_end;
+ 
+    const bool push_ubo_ranges =
+-      pdevice->info.verx10 >= 75 &&
+       has_const_ubo && nir->info.stage != MESA_SHADER_COMPUTE;
+ 
+    if (push_ubo_ranges && (robust_flags & ELK_ROBUSTNESS_UBO)) {
+@@ -210,7 +209,8 @@ anv_nir_compute_push_layout(nir_shader *nir,
+          }
+ 
+          const struct anv_pipeline_binding *binding =
+-            &map->surface_to_descriptor[ubo_range->block];
++            &map->surface_to_descriptor[ubo_range->block &
++                                        ~ELK_UBO_HAS_BLOCK_SURFACE];
+ 
+          map->push_ranges[n++] = (struct anv_push_range) {
+             .set = binding->set,
+@@ -230,14 +230,6 @@ anv_nir_compute_push_layout(nir_shader *nir,
+          range_start_reg += ubo_range->length;
+       }
+    } else {
+-      /* For Ivy Bridge, the push constants packets have a different
+-       * rule that would require us to iterate in the other direction
+-       * and possibly mess around with dynamic state base address.
+-       * Don't bother; just emit regular push constants at n = 0.
+-       *
+-       * In the compute case, we don't have multiple push ranges so it's
+-       * better to just provide one in push_ranges[0].
+-       */
+       map->push_ranges[0] = push_constant_range;
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 013c7b4..114fbe5 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2811,7 +2811,6 @@ cmd_buffer_emit_push_constant(struct anv_cmd_buffer *cmd_buffer,
+          const struct anv_pipeline_bind_map *bind_map =
+             &pipeline->shaders[stage]->bind_map;
+ 
+-#if GFX_VERx10 >= 75
+          /* The Skylake PRM contains the following restriction:
+           *
+           *    "The driver must ensure The following case does not occur
+@@ -2824,40 +2823,17 @@ cmd_buffer_emit_push_constant(struct anv_cmd_buffer *cmd_buffer,
+           * This way, slot 0 is only used if slot 3 is also used.
+           */
+          assert(buffer_count <= 4);
+-         const unsigned shift = 4 - buffer_count;
++         const unsigned shift = GFX_VERx10 == 70 ? 0 : 4 - buffer_count;
+          for (unsigned i = 0; i < buffer_count; i++) {
+             const struct anv_push_range *range = &bind_map->push_ranges[i];
+ 
+             /* At this point we only have non-empty ranges */
+             assert(range->length > 0);
+ 
+-            /* For Ivy Bridge, make sure we only set the first range (actual
+-             * push constants)
+-             */
+-            assert((GFX_VERx10 >= 75) || i == 0);
+-
+             c.ConstantBody.ReadLength[i + shift] = range->length;
+             c.ConstantBody.Buffer[i + shift] =
+                anv_address_add(buffers[i], range->start * 32);
+          }
+-#else
+-         /* For Ivy Bridge, push constants are relative to dynamic state
+-          * base address and we only ever push actual push constants.
+-          */
+-         if (bind_map->push_ranges[0].length > 0) {
+-            assert(buffer_count == 1);
+-            assert(bind_map->push_ranges[0].set ==
+-                   ANV_DESCRIPTOR_SET_PUSH_CONSTANTS);
+-            assert(buffers[0].bo ==
+-                   cmd_buffer->device->dynamic_state_pool.block_pool.bo);
+-            c.ConstantBody.ReadLength[0] = bind_map->push_ranges[0].length;
+-            c.ConstantBody.Buffer[0].bo = NULL;
+-            c.ConstantBody.Buffer[0].offset = buffers[0].offset;
+-         }
+-         assert(bind_map->push_ranges[1].length == 0);
+-         assert(bind_map->push_ranges[2].length == 0);
+-         assert(bind_map->push_ranges[3].length == 0);
+-#endif
+       }
+    }
+ }
+diff --git a/src/intel/vulkan_hasvk/genX_state.c b/src/intel/vulkan_hasvk/genX_state.c
+index 9f4c974..0f3fb3c 100644
+--- a/src/intel/vulkan_hasvk/genX_state.c
++++ b/src/intel/vulkan_hasvk/genX_state.c
+@@ -81,6 +81,13 @@ init_render_queue_state(struct anv_queue *queue)
+    anv_batch_emit(&batch, GENX(3DSTATE_WM_HZ_OP), hzp);
+ #endif
+ 
++#if GFX_VERx10 == 70
++   anv_batch_write_reg(&batch, GENX(INSTPM), instpm) {
++      instpm.CONSTANT_BUFFERAddressOffsetDisable = true;
++      instpm.CONSTANT_BUFFERAddressOffsetDisableMask = true;
++   }
++#endif
++
+    /* Set the "CONSTANT_BUFFER Address Offset Disable" bit, so
+     * 3DSTATE_CONSTANT_XS buffer 0 is an absolute address.
+     *
+-- 
+2.56.1
+

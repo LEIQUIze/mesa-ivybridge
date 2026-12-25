@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:42:53 +0000
+Subject: [PATCH] ivb-0025
+
+Generated-by: LLM
+---
+ src/intel/isl/isl.c                           |  5 +++++
+ src/intel/vulkan_hasvk/anv_blorp.c            |  7 +++++++
+ src/intel/vulkan_hasvk/anv_image.c            | 18 +++++++++++++++++-
+ .../anv_nir_apply_pipeline_layout.c           | 19 +++++++++++++++++--
+ 4 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/isl/isl.c b/src/intel/isl/isl.c
+index b02f7ae..287b0bf 100644
+--- a/src/intel/isl/isl.c
++++ b/src/intel/isl/isl.c
+@@ -4106,6 +4106,11 @@ isl_surf_get_hiz_surf(const struct isl_device *dev,
+    if (surf->usage & ISL_SURF_USAGE_SPARSE_BIT)
+       return false;
+ 
++   if (ISL_GFX_VER(dev) == 7 &&
++       surf->logical_level0_px.array_len > 1 &&
++       surf->logical_level0_px.height % 4 != 0)
++      return false;
++
+    /* From the Sandy Bridge PRM, Vol 2 Part 1,
+     * 3DSTATE_DEPTH_BUFFER::Hierarchical Depth Buffer Enable,
+     *
+diff --git a/src/intel/vulkan_hasvk/anv_blorp.c b/src/intel/vulkan_hasvk/anv_blorp.c
+index 61a3e75..0947404 100644
+--- a/src/intel/vulkan_hasvk/anv_blorp.c
++++ b/src/intel/vulkan_hasvk/anv_blorp.c
+@@ -1727,8 +1727,15 @@ anv_image_hiz_op(struct anv_cmd_buffer *cmd_buffer,
+                                 0, ANV_IMAGE_LAYOUT_EXPLICIT_AUX,
+                                 image->planes[plane].aux_usage, &surf);
+ 
++   const struct intel_device_info *devinfo = cmd_buffer->device->info;
++   if (devinfo->ver == 7)
++      anv_genX(devinfo, cmd_buffer_emit_gfx7_depth_flush)(cmd_buffer);
++
+    blorp_hiz_op(&batch, &surf, level, base_layer, layer_count, hiz_op);
+ 
++   if (devinfo->ver == 7)
++      anv_genX(devinfo, cmd_buffer_emit_gfx7_depth_flush)(cmd_buffer);
++
+    anv_blorp_batch_finish(&batch);
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 6fa4a58..e731878 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -569,7 +569,7 @@ add_aux_surface_if_supported(struct anv_device *device,
+          return VK_SUCCESS;
+       }
+ 
+-      if (device->info->ver == 7) {
++      if (device->info->ver == 7 && device->info->verx10 != 70) {
+          anv_perf_warn(VK_LOG_OBJS(&image->vk.base), "Implement gfx7 HiZ");
+          return VK_SUCCESS;
+       }
+@@ -590,6 +590,12 @@ add_aux_surface_if_supported(struct anv_device *device,
+                                  &image->planes[plane].aux_surface.isl);
+       if (!ok)
+          return VK_SUCCESS;
++
++      image->planes[plane].aux_usage = ISL_AUX_USAGE_HIZ;
++
++      return add_surface(device, image, &image->planes[plane].aux_surface,
++                         ANV_IMAGE_MEMORY_BINDING_PLANE_0 + plane,
++                         ANV_OFFSET_IMPLICIT);
+    } else if ((aspect & VK_IMAGE_ASPECT_ANY_COLOR_BIT_ANV) && image->vk.samples == 1) {
+       if (image->n_planes != 1) {
+          /* Multiplanar images seem to hit a sampler bug with CCS and R16G16
+@@ -2002,6 +2008,16 @@ anv_layout_to_aux_state(const struct intel_device_info * const devinfo,
+    }
+ 
+    switch (aux_usage) {
++   case ISL_AUX_USAGE_HIZ:
++      if (aux_supported) {
++         assert(clear_supported);
++         return ISL_AUX_STATE_COMPRESSED_CLEAR;
++      } else if (read_only) {
++         return ISL_AUX_STATE_RESOLVED;
++      } else {
++         return ISL_AUX_STATE_AUX_INVALID;
++      }
++
+    case ISL_AUX_USAGE_CCS_D:
+       /* We only support clear in exactly one state */
+       if (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index e36f475..705d3dd 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1145,11 +1145,23 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    nir_def *placeholder = nir_undef(b, 4, 32);
+    nir_def_rewrite_uses(&tex->def, placeholder);
+ 
+-   nir_push_if(b, nir_ine_imm(b, swiz, identity));
+-
+    assert(tex->def.bit_size == 32);
+    assert(tex->def.num_components == 4);
+ 
++   const uint32_t opaque = ISL_CHANNEL_SELECT_RED |
++                           ISL_CHANNEL_SELECT_GREEN << 8 |
++                           ISL_CHANNEL_SELECT_BLUE << 16 |
++                           ISL_CHANNEL_SELECT_ONE << 24;
++   nir_def *one =
++      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ?
++      nir_imm_float(b, 1) : nir_imm_int(b, 1);
++
++   nir_push_if(b, nir_ine_imm(b, swiz, identity));
++
++   nir_push_if(b, nir_ieq_imm(b, swiz, opaque));
++   nir_def *opaque_res = nir_vector_insert_imm(b, &tex->def, one, 3);
++   nir_push_else(b, NULL);
++
+    /* Initializing to undef is ok; nir_opt_undef will clean it up. */
+    nir_def *undef = nir_undef(b, 1, 32);
+    nir_def *comps[8];
+@@ -1173,6 +1185,9 @@ lower_gfx7_tex_swizzle(nir_builder *b, nir_tex_instr *tex, unsigned plane,
+    }
+    nir_def *swiz_tex_res = nir_vec(b, swiz_comps, 4);
+ 
++   nir_pop_if(b, NULL);
++   swiz_tex_res = nir_if_phi(b, opaque_res, swiz_tex_res);
++
+    nir_pop_if(b, NULL);
+    nir_def *result = nir_if_phi(b, swiz_tex_res, &tex->def);
+ 
+-- 
+2.56.1
+

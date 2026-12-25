@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:49:08 +0000
+Subject: [PATCH] ivb-0034
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_blorp.c       |  5 +--
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 39 ++++++++++++++----------
+ 2 files changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_blorp.c b/src/intel/vulkan_hasvk/anv_blorp.c
+index 0947404..c171abc 100644
+--- a/src/intel/vulkan_hasvk/anv_blorp.c
++++ b/src/intel/vulkan_hasvk/anv_blorp.c
+@@ -1596,10 +1596,7 @@ anv_image_clear_color(struct anv_cmd_buffer *cmd_buffer,
+                       uint32_t level, uint32_t base_layer, uint32_t layer_count,
+                       VkRect2D area, union isl_color_value clear_color)
+ {
+-   assert(image->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT);
+-
+-   /* We don't support planar images with multisampling yet */
+-   assert(image->n_planes == 1);
++   assert(image->vk.aspects & VK_IMAGE_ASPECT_ANY_COLOR_BIT_ANV);
+ 
+    struct blorp_batch batch;
+    anv_blorp_batch_init(cmd_buffer, &batch, 0);
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index bca00fb..1f3d675 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -344,8 +344,11 @@ anv_can_fast_clear_color_view(struct anv_device * device,
+                               uint32_t num_layers,
+                               VkRect2D render_area)
+ {
++   const uint32_t plane =
++      anv_image_aspect_to_plane(iview->image, iview->vk.aspects);
++
+    if (iview->planes[0].isl.base_array_layer >=
+-       anv_image_aux_layers(iview->image, VK_IMAGE_ASPECT_COLOR_BIT,
++       anv_image_aux_layers(iview->image, iview->vk.aspects,
+                             iview->planes[0].isl.base_level))
+       return false;
+ 
+@@ -355,7 +358,7 @@ anv_can_fast_clear_color_view(struct anv_device * device,
+     */
+    enum anv_fast_clear_type fast_clear_type =
+       anv_layout_to_fast_clear_type(device->info, iview->image,
+-                                    VK_IMAGE_ASPECT_COLOR_BIT,
++                                    iview->vk.aspects,
+                                     layout);
+    switch (fast_clear_type) {
+    case ANV_FAST_CLEAR_NONE:
+@@ -388,7 +391,7 @@ anv_can_fast_clear_color_view(struct anv_device * device,
+     * format re-interpretation is for sRGB.
+     */
+    if (isl_color_value_requires_conversion(clear_color,
+-                                           &iview->image->planes[0].primary_surface.isl,
++                                           &iview->image->planes[plane].primary_surface.isl,
+                                            &iview->planes[0].isl)) {
+       anv_perf_warn(VK_LOG_OBJS(&iview->vk.base),
+                     "Cannot fast-clear to colors which would require "
+@@ -5195,6 +5198,8 @@ void genX(CmdBeginRendering)(
+       const VkRenderingAttachmentInfo *att =
+          &pRenderingInfo->pColorAttachments[i];
+       ANV_FROM_HANDLE(anv_image_view, iview, att->imageView);
++      const VkImageAspectFlagBits aspect = iview->vk.aspects;
++      const uint32_t plane = anv_image_aspect_to_plane(iview->image, aspect);
+       const VkImageLayout initial_layout = attachment_initial_layout(att);
+ 
+       assert(render_area.offset.x + render_area.extent.width <=
+@@ -5212,7 +5217,7 @@ void genX(CmdBeginRendering)(
+       enum isl_aux_usage aux_usage =
+          anv_layout_to_aux_usage(cmd_buffer->device->info,
+                                  iview->image,
+-                                 VK_IMAGE_ASPECT_COLOR_BIT,
++                                 aspect,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                  att->imageLayout);
+ 
+@@ -5238,7 +5243,7 @@ void genX(CmdBeginRendering)(
+             if (is_multiview) {
+                u_foreach_bit(view, gfx->view_mask) {
+                   transition_color_buffer(cmd_buffer, iview->image,
+-                                          VK_IMAGE_ASPECT_COLOR_BIT,
++                                          aspect,
+                                           iview->vk.base_mip_level, 1,
+                                           iview->vk.base_array_layer + view,
+                                           1, /* layer_count */
+@@ -5249,7 +5254,7 @@ void genX(CmdBeginRendering)(
+                }
+             } else {
+                transition_color_buffer(cmd_buffer, iview->image,
+-                                       VK_IMAGE_ASPECT_COLOR_BIT,
++                                       aspect,
+                                        iview->vk.base_mip_level, 1,
+                                        iview->vk.base_array_layer,
+                                        gfx->layer_count,
+@@ -5274,7 +5279,7 @@ void genX(CmdBeginRendering)(
+                anv_image_ccs_op(cmd_buffer, iview->image,
+                                 iview->planes[0].isl.format,
+                                 iview->planes[0].isl.swizzle,
+-                                VK_IMAGE_ASPECT_COLOR_BIT,
++                                aspect,
+                                 0, 0, 1, ISL_AUX_OP_FAST_CLEAR,
+                                 &fast_clear_color,
+                                 false);
+@@ -5282,7 +5287,7 @@ void genX(CmdBeginRendering)(
+                anv_image_mcs_op(cmd_buffer, iview->image,
+                                 iview->planes[0].isl.format,
+                                 iview->planes[0].isl.swizzle,
+-                                VK_IMAGE_ASPECT_COLOR_BIT,
++                                aspect,
+                                 0, 1, ISL_AUX_OP_FAST_CLEAR,
+                                 &fast_clear_color,
+                                 false);
+@@ -5292,7 +5297,7 @@ void genX(CmdBeginRendering)(
+             clear_layer_count--;
+ 
+             set_image_clear_color(cmd_buffer, iview->image,
+-                                  VK_IMAGE_ASPECT_COLOR_BIT, clear_color);
++                                  aspect, clear_color);
+ 
+             if (isl_color_value_is_zero(clear_color,
+                                         iview->planes[0].isl.format)) {
+@@ -5302,11 +5307,11 @@ void genX(CmdBeginRendering)(
+                 * it's being used for sampling.
+                 */
+                set_image_fast_clear_state(cmd_buffer, iview->image,
+-                                          VK_IMAGE_ASPECT_COLOR_BIT,
++                                          aspect,
+                                           ANV_FAST_CLEAR_DEFAULT_VALUE);
+             } else {
+                set_image_fast_clear_state(cmd_buffer, iview->image,
+-                                          VK_IMAGE_ASPECT_COLOR_BIT,
++                                          aspect,
+                                           ANV_FAST_CLEAR_ANY);
+             }
+          }
+@@ -5314,7 +5319,7 @@ void genX(CmdBeginRendering)(
+          if (is_multiview) {
+             u_foreach_bit(view, clear_view_mask) {
+                anv_image_clear_color(cmd_buffer, iview->image,
+-                                     VK_IMAGE_ASPECT_COLOR_BIT,
++                                     aspect,
+                                      aux_usage,
+                                      iview->planes[0].isl.format,
+                                      iview->planes[0].isl.swizzle,
+@@ -5324,7 +5329,7 @@ void genX(CmdBeginRendering)(
+             }
+          } else if (clear_layer_count > 0) {
+             anv_image_clear_color(cmd_buffer, iview->image,
+-                                  VK_IMAGE_ASPECT_COLOR_BIT,
++                                  aspect,
+                                   aux_usage,
+                                   iview->planes[0].isl.format,
+                                   iview->planes[0].isl.swizzle,
+@@ -5353,7 +5358,7 @@ void genX(CmdBeginRendering)(
+ 
+       anv_image_fill_surface_state(cmd_buffer->device,
+                                    iview->image,
+-                                   VK_IMAGE_ASPECT_COLOR_BIT,
++                                   aspect,
+                                    &isl_view,
+                                    ISL_SURF_USAGE_RENDER_TARGET_BIT,
+                                    aux_usage, &fast_clear_color,
+@@ -5365,13 +5370,13 @@ void genX(CmdBeginRendering)(
+ 
+       if ((att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+            (gfx->rendering_flags & VK_RENDERING_RESUMING_BIT)) &&
+-          iview->image->planes[0].aux_usage != ISL_AUX_USAGE_NONE &&
++          iview->image->planes[plane].aux_usage != ISL_AUX_USAGE_NONE &&
+           iview->planes[0].isl.base_level == 0 &&
+           iview->planes[0].isl.base_array_layer == 0) {
+          genX(copy_fast_clear_dwords)(cmd_buffer,
+                                       gfx->color_att[i].surface_state.state,
+                                       iview->image,
+-                                      VK_IMAGE_ASPECT_COLOR_BIT,
++                                      aspect,
+                                       false /* copy to ss */);
+       }
+ 
+@@ -5676,6 +5681,8 @@ void genX(CmdEndRendering)(
+    bool has_color_resolve = false;
+    for (uint32_t i = 0; i < gfx->color_att_count; i++) {
+       cmd_buffer_mark_attachment_written(cmd_buffer, &gfx->color_att[i],
++                                         gfx->color_att[i].iview ?
++                                         gfx->color_att[i].iview->vk.aspects :
+                                          VK_IMAGE_ASPECT_COLOR_BIT);
+ 
+       /* Stash this off for later */
+-- 
+2.56.1
+

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:40:31 +0000
+Subject: [PATCH] ivb-0032
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_device.c      | 2 +-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index dd0f9bb..75a98d2 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -3711,7 +3711,7 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
+     * This would ensure that not internal padding would be needed for
+     * 16-bit types.
+     */
+-   if (device->vk.enabled_features.robustBufferAccess &&
++   if (device->robust_buffer_access &&
+        (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ||
+         usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+       pMemoryRequirements->memoryRequirements.size = align64(size, 4);
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 9ad90e5..bca00fb 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2857,7 +2857,7 @@ cmd_buffer_flush_push_constants(struct anv_cmd_buffer *cmd_buffer,
+    const struct anv_graphics_pipeline *pipeline = gfx_state->pipeline;
+ 
+    /* Compute robust pushed register access mask for each stage. */
+-   if (cmd_buffer->device->vk.enabled_features.robustBufferAccess) {
++   if (cmd_buffer->device->robust_buffer_access) {
+       anv_foreach_stage(stage, dirty_stages) {
+          if (!anv_pipeline_has_stage(pipeline, stage))
+             continue;
+-- 
+2.56.1
+

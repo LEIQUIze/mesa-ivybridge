@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:49:08 +0000
+Subject: [PATCH] ivb-0037
+
+Generated-by: LLM
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 966c8cb..eacf38f 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -2361,6 +2361,11 @@ anv_queue_submit(struct vk_queue *vk_queue,
+    VkResult result;
+ 
+    if (queue->device->info->no_hw) {
++      if (INTEL_DEBUG(DEBUG_BATCH)) {
++         pthread_mutex_lock(&device->mutex);
++         anv_queue_submit_locked(queue, submit);
++         pthread_mutex_unlock(&device->mutex);
++      }
+       for (uint32_t i = 0; i < submit->signal_count; i++) {
+          result = vk_sync_signal(&device->vk,
+                                  submit->signals[i].sync,
+-- 
+2.56.1
+

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 LEIQUIze
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ivb-driver: chooses and checks the graphics driver of Intel Ivy Bridge.
+#
+#   ivb-driver status                    which driver the system uses, and whether anything is out of place (exits with 0 if all is well)
+#   ivb-driver test                      draws and reads back in OpenGL, OpenGL ES and Vulkan
+#   ivb-driver with-original PROGRAM...  runs one program with the official Mesa only; needs no administrator
+#   sudo ivb-driver original             goes back to the official Mesa in the whole system, until told otherwise
+#   sudo ivb-driver patched              puts the patched driver first in the whole system
+#
+# Black screen after booting? In the GRUB menu press "e", add  ivb.driver=original  to the end of the line that starts with "linux" and press
+# Ctrl+X: it is valid for that boot only. Or go to a terminal (Ctrl+Alt+F2), log in and run "sudo ivb-driver original".
+#
+# How it works: the official Mesa stays untouched in /usr/lib. The patched one lives in a folder of its own, and a file in /etc/ld.so.conf.d makes the
+# system find it first. No file of another package is changed, so updating or reinstalling the official Mesa does not change the choice.
+set -u
+R=${IVB_ROOT:-}                                          # IVB_ROOT: for tests only
+D64=/usr/lib/mesa-ivybridge; D32=/usr/lib32/mesa-ivybridge; CONF=$R/etc/ld.so.conf.d/00-mesa-ivybridge.conf; CHOICE=$R/etc/mesa-ivybridge.conf
+FLATPAK=$R/var/lib/flatpak/extension/org.freedesktop.Platform.GL.host/x86_64/1.4; NOTICE=$R/run/ivb-driver.notice; LDC=(ldconfig ${R:+-r "$R"})
+TESTING=$R/var/lib/ivb-driver/testing                    # exists while the test runs: if it is still there at the next boot, the test froze the computer
+
+need_root() { [ "$(id -u)" = 0 ] || { echo "ivb-driver: this needs an administrator. Run: sudo ivb-driver $1" >&2; exit 1; }; }
+chosen() { local m; m=$(sed -n 's/^mode=//p' "$CHOICE" 2>/dev/null | tail -1); echo "${m:-patched}"; }
+# the first path that the system's loader gives for a library; $2 is "libc6,x86-64" or "libc6"
+find_lib() { "${LDC[@]}" -p 2>/dev/null | awk -v n="$1" -v a="$2" '$1 == n { t = $0; sub(/^[^(]*\(/, "", t); sub(/\).*/, "", t); if (t == a || index(t, a ",") == 1 && (a != "libc6" || t !~ /x86-64/)) { print $NF; exit } }'; }
+in_use() { case $(find_lib libEGL_mesa.so.0 libc6,x86-64) in $D64/*) echo patched;; "") echo none;; *) echo original;; esac; }
+
+# every graphics chip has to be an Ivy Bridge: this Mesa has no driver for any other, and it would come first for all of them
+only_ivy_bridge() {
+  local c n=0; { [ -n "${IVB_FORCE:-}" ] || grep -qx 'force=1' "$CHOICE" 2>/dev/null; } && return 0
+  for c in /sys/bus/pci/devices/*; do
+    case $(cat "$c/class") in 0x03*) ;; *) continue;; esac
+    case $(cat "$c/vendor" "$c/device" | tr '\n' ' ') in
+      "0x8086 0x0152 "|"0x8086 0x0156 "|"0x8086 0x015a "|"0x8086 0x0162 "|"0x8086 0x0166 "|"0x8086 0x016a ") n=$((n + 1));;
+      *) echo "ivb-driver: ${c##*/} is another graphics chip ($(cat "$c/vendor"):$(cat "$c/device")). This Mesa has no driver for it." >&2; return 1;;
+    esac
+  done
+  [ $n -gt 0 ] || { echo "ivb-driver: no Ivy Bridge graphics here." >&2; return 1; }
+}
+# the patched driver draws and reads back before the system is told to use it. The mark is on disk first, in case the test freezes the computer
+safe_to_use() {
+  local r; { mkdir -p "${TESTING%/*}" && date > "$TESTING"; } || { echo "cannot write $TESTING: not testing without that protection"; return 1; }
+  sync "$TESTING" 2>/dev/null
+  run_tests "$1"; r=$?; rm -f "$TESTING"; return $r
+}
+
+apply() { # apply patched|original: touches only what is different
+  if [ "$1" = patched ]; then
+    [ -e "$R$D64/libEGL_mesa.so.0" ] || { echo "ivb-driver: $D64 does not exist; is the mesa-ivybridge package installed?" >&2; return 1; }
+    mkdir -p "${CONF%/*}"
+    { echo "# created by ivb-driver; to go back to the official Mesa: sudo ivb-driver original"; echo "$D64"; if [ -d "$R$D32" ]; then echo "$D32"; fi; } > "$CONF.new" && mv -f "$CONF.new" "$CONF" || return 1
+    if [ -d "$R/var/lib/flatpak" ]; then
+      if [ -e "$FLATPAK" ] && [ ! -L "$FLATPAK" ]; then echo "ivb-driver: $FLATPAK exists and is not ours; Flatpak programs stay as they are" >&2
+      else mkdir -p "${FLATPAK%/*}"; ln -sfn "$D64/flatpak" "$FLATPAK"; fi
+    fi
+  else
+    rm -f "$CONF"; [ -L "$FLATPAK" ] && rm -f "$FLATPAK"
+  fi
+  "${LDC[@]}" || return 1
+  [ "$(in_use)" = "$1" ] || { echo "ivb-driver: asked for '$1' and the system ended up with '$(in_use)'" >&2; return 1; }
+}
+
+line() { printf '  %-22s %s\n' "$1" "$2"; }
+status() {
+  local want use bad=0 n a p; want=$(chosen); use=$(in_use); echo "driver in use: $use   (saved choice: $want)"
+  [ -s "$NOTICE" ] && { echo; sed 's/^/  NOTICE: /' "$NOTICE"; echo; }
+  for a in libc6,x86-64 libc6; do
+    [ $a = libc6 ] && [ ! -d "$R$D32" ] && { line "32-bit" "package lib32-mesa-ivybridge not installed: 32-bit programs use the original"; continue; }
+    for n in libEGL_mesa.so.0 libGLX_mesa.so.0 libgbm.so.1 libvulkan_intel_hasvk.so; do
+      p=$(find_lib $n $a); case $p in $D64/*|$D32/*) p=patched;; "") p="NOT FOUND"; bad=1;; *) p="original ($p)";; esac
+      [ "${p%% *}" = "$want" ] || bad=1; line "$([ $a = libc6 ] && echo 32 || echo 64) $n" "$p"
+    done
+  done
+  if [ -d "$R/var/lib/flatpak" ]; then if [ -L "$FLATPAK" ]; then line Flatpak patched; else line Flatpak original; [ "$want" = original ] || bad=1; fi; fi
+  for a in "$R"/usr/share/vulkan/icd.d/intel_hasvk_icd*.json "$R"/usr/share/glvnd/egl_vendor.d/50_mesa.json; do # an absolute path here would bypass the choice
+    [ -e "$a" ] && grep -q '"library_path" *: *"/' "$a" && [ "$want" = patched ] && { line "${a##*/}" "names a fixed path: it does NOT use the patched driver"; bad=1; }
+  done
+  [ $bad = 0 ] && echo "all in place" || { echo "something is out of place. To apply again: sudo ivb-driver $want"; return 1; }
+}
+run_tests() { # always the patched driver, whichever one the system uses
+  local r=0 b; [ -x "$D64/bin/driver-check" ] || { echo "the test program is missing"; return 1; }
+  for b in "$D64/bin/driver-check" "$D32/bin/driver-check"; do
+    [ -x "$b" ] || continue; echo "$([ "${b#"$D32"}" != "$b" ] && echo 32 || echo 64)-bit:"
+    LD_LIBRARY_PATH=$D64:$D32 MESA_SHADER_CACHE_DISABLE=1 timeout -k 5 "${1:-20}" "$b" 2>/dev/null || r=1
+  done; return $r
+}
+turn_on() { only_ivy_bridge || return 1; safe_to_use 20 || { echo "ivb-driver: the patched driver failed the test" >&2; return 1; }; apply patched; }
+FROZE="The last test of the patched driver did not finish: the computer may have frozen. The original stays in use until you run: sudo ivb-driver patched"
+back() { apply original || echo "ivb-driver: could NOT go back to the original driver; the system uses: $(in_use)" >&2; }
+
+case ${1:-status} in
+  status) status;;
+  test) run_tests;;
+  with-original) shift; [ $# -gt 0 ] || { echo "usage: ivb-driver with-original PROGRAM [arguments]" >&2; exit 2; }
+    exec env LD_LIBRARY_PATH="/usr/lib:/usr/lib32${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$@";;
+  original|patched) need_root "$1"; if [ "$1" = patched ]; then turn_on; else rm -f "$TESTING"; apply original; fi || { echo "the system uses: $(in_use)" >&2; exit 1; }
+    printf '# driver mode: patched or original. Change it with: sudo ivb-driver patched|original\nmode=%s\n%s' "$1" "${IVB_FORCE:+force=1
+}" > "$CHOICE"; rm -f "$NOTICE"
+    echo "done: the system uses the $1 driver. It is valid for programs started from now on; for the desktop, log out and in again.";;
+  apply) need_root apply                                # called by pacman after installing or upgrading
+    if [ "$(chosen)" = patched ] && [ -e "$TESTING" ]; then back; echo "$FROZE"; exit 0; fi
+    if [ "$(chosen)" = patched ]; then turn_on; else apply original; fi || { back; exit 1; };;
+  undo) need_root undo; apply original; rm -rf "${TESTING%/*}";;  # called by pacman before removing
+  rescue) need_root rescue; [ ! -e "$TESTING" ] || back;;  # called by systemd if the test at boot had to be killed
+  boot) need_root boot                                  # called by ivb-driver.service before the login screen
+    want=$(sed -n 's/.*\bivb\.driver=\([a-z]*\).*/\1/p' /proc/cmdline); rm -f "$NOTICE"
+    case $want in original|patched) [ "$want" = "$(chosen)" ] || echo "For this boot only: $want driver, requested on the kernel command line." > "$NOTICE";; *) want=$(chosen);; esac
+    [ "$want" = patched ] || { [ "$(in_use)" = original ] || apply original; exit 0; }
+    if [ -e "$TESTING" ]; then # the computer stopped during the last test
+      back; echo "$FROZE" | tee "$NOTICE"; exit 0
+    fi
+    for _ in $(seq 100); do [ -e /dev/dri/renderD128 ] && break; sleep 0.1; done
+    if ! s=$(only_ivy_bridge 2>&1); then back; echo "The patched driver was not used: $s" | tee "$NOTICE"
+    elif s=$(safe_to_use 15 2>&1); then [ "$(in_use)" = patched ] || apply patched
+    else # never in silence: it stays in the notice and in the system log, and the next boot tries again
+      echo "$s"; back
+      echo "The patched driver failed the test at boot. THIS BOOT ONLY uses the original; the next one tries again. Details: journalctl -b -u ivb-driver" | tee "$NOTICE"
+    fi;;
+  *) sed -n '4,17s/^# \{0,1\}//p' "$0"; exit 2;;
+esac

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:48:59 +0000
+Subject: [PATCH] ivb-0017
+
+Generated-by: LLM
+---
+ src/gallium/drivers/crocus/crocus_program.c | 4 ++++
+ src/intel/compiler/elk/elk_nir.c            | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index a029acf..a70a2b4 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -534,6 +534,7 @@ crocus_setup_uniforms(ASSERTED const struct intel_device_info *devinfo,
+             unsigned ucp = nir_intrinsic_ucp_id(intrin);
+ 
+             if (ucp_idx[ucp] == -1) {
++               num_system_values = align(num_system_values, 4);
+                ucp_idx[ucp] = num_system_values;
+                num_system_values += 4;
+             }
+@@ -559,6 +560,7 @@ crocus_setup_uniforms(ASSERTED const struct intel_device_info *devinfo,
+             break;
+          case nir_intrinsic_load_tess_level_outer_default:
+             if (tess_outer_default_idx == -1) {
++               num_system_values = align(num_system_values, 4);
+                tess_outer_default_idx = num_system_values;
+                num_system_values += 4;
+             }
+@@ -574,6 +576,7 @@ crocus_setup_uniforms(ASSERTED const struct intel_device_info *devinfo,
+             break;
+          case nir_intrinsic_load_tess_level_inner_default:
+             if (tess_inner_default_idx == -1) {
++               num_system_values = align(num_system_values, 4);
+                tess_inner_default_idx = num_system_values;
+                num_system_values += 2;
+             }
+@@ -600,6 +603,7 @@ crocus_setup_uniforms(ASSERTED const struct intel_device_info *devinfo,
+                for (int i = 0; i < num_images; i++) {
+                   const unsigned img = var->data.binding + i;
+ 
++                  num_system_values = align(num_system_values, 4);
+                   img_idx[img] = num_system_values;
+                   num_system_values += ISL_IMAGE_PARAM_SIZE;
+ 
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index caa52a5..accf31e 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -128,7 +128,7 @@ remap_tess_levels(nir_builder *b, nir_intrinsic_instr *intr,
+       return false;
+    }
+ 
+-   if (out_of_bounds) {
++   if (out_of_bounds || (write && !mask)) {
+       if (!write)
+          nir_def_rewrite_uses(&intr->def, nir_undef(b, 1, 32));
+       nir_instr_remove(&intr->instr);
+-- 
+2.56.1
+

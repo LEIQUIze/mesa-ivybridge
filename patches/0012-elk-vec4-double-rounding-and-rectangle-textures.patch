@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:36:03 +0000
+Subject: [PATCH] ivb-0012
+
+Generated-by: LLM
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 324cbfe..06ff6d6 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1140,6 +1140,7 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       assert(instr->def.bit_size < 64);
+       FALLTHROUGH;
+    case nir_op_fadd:
++   case nir_op_fadd_rtne:
+       try_immediate_source(instr, op, true);
+       inst = emit(ADD(dst, op[0], op[1]));
+       break;
+@@ -1900,6 +1901,9 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+       }
+    }
+ 
++   if (instr->op == nir_texop_tex && lod.file == BAD_FILE)
++      lod = elk_imm_f(0.0f);
++
+    if (instr->op == nir_texop_txf_ms ||
+        instr->op == nir_texop_samples_identical) {
+       assert(coord_type != NULL);
+-- 
+2.56.1
+

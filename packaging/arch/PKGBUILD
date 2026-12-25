@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: 2026 LEIQUIze
+# SPDX-License-Identifier: GPL-3.0-or-later
+# shellcheck shell=bash disable=SC2034,SC2054,SC2128,SC2154,SC2164
+# Maintainer: LEIQUIze <176964430+LEIQUIze@users.noreply.github.com>
+#
+# Mesa for Intel Ivy Bridge (HD Graphics 2500 and 4000), installed NEXT TO the official Mesa. Nothing here overwrites a file of another package: the
+# libraries live in /usr/lib/mesa-ivybridge and /usr/lib32/mesa-ivybridge, and ivb-driver puts them first through ld.so.conf.d.
+# What each patch does and why: docs/PATCHES.md. After changing any file here or in patches/, run ./update-checksums.sh
+pkgbase=mesa-ivybridge
+pkgname=(mesa-ivybridge lib32-mesa-ivybridge)
+_mesa=26.3.2
+_series=44
+pkgver=$_mesa.$_series
+pkgrel=3
+pkgdesc="Mesa for Intel Ivy Bridge: OpenGL 4.6, OpenGL ES 3.2 and Vulkan 1.3 (not certified), next to the official Mesa"
+arch=(x86_64)
+url="https://github.com/LEIQUIze/mesa-ivybridge"
+license=("MIT AND BSD-3-Clause AND SGI-B-2.0 AND GPL-3.0-or-later")
+# clang, libclc and the SPIR-V translator only compile the internal shaders (the mesa_clc tool); the finished driver does not use LLVM
+makedepends=(clang expat glslang libclc libdrm libelf libglvnd libx11 libxcb libxext libxshmfence libxxf86vm llvm meson python-mako python-packaging
+  python-yaml spirv-llvm-translator spirv-tools systemd-libs wayland wayland-protocols xcb-util-keysyms xorgproto zlib zstd
+  lib32-expat lib32-gcc-libs lib32-libdrm lib32-libelf lib32-libglvnd lib32-libx11 lib32-libxcb lib32-libxext lib32-libxshmfence
+  lib32-libxxf86vm lib32-systemd lib32-wayland lib32-xcb-util-keysyms lib32-zlib lib32-zstd)
+options=(!lto !debug strip)
+source=("https://archive.mesa3d.org/mesa-$_mesa.tar.xz" older-glibc.h lib32.ini check-libraries.sh driver-check.c versions.c opencl-ivb.c ivb-driver ivb-gpu ivb-driver.service
+  mesa-ivybridge.install lib32-mesa-ivybridge.install)
+sha256sums=(
+  a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
+  4978146eede0a1388bb1bef4773b8cb680e4afa06c0c2d4116ac8b990d5e1359
+  dee262ae0a959c10069ea77a475de61b98c494dcd2738c93b2221881afa21832
+  651559138b9449caec64a5a53ea8fc72cd3e537146009b52749a77db6aa1bfdc
+  df3601452b0fc415835938597fd1d81a04df60f40aa9fdd0c040a6740fc77285
+  3033405936689d0f75f14e45349b08fbc6f3153b7978867d00f182cc8258d9da
+  898493facc49f9a0c85f40c8489bd0f7bc92e02006b9b2c209c0f069d8a1fc44
+  434f300543f24f8acd365d0848ac5bfb039f606139f38153d7060cf81a57171d
+  5a188c9eb4843b192a60594003550ca54f803f3e53875c3abc23fbcf703a4624
+  102a5b442afc861c2816004ba535574fa96cc3dafb252483d649a6bddbfa2a92
+  9b4980a6b7222fec573910bed58ec2d44418e9a81599fff23743a685102936ff
+  d366d3ff9b1b8b285eca003d7f1c20ba4d86ba5f22c6fac663d525b788b60f52)
+
+prepare() {
+  cd "mesa-$_mesa"
+  local p n=0
+  while read -r p; do patch -Np1 -s -i "$startdir/../../patches/$p"; n=$((n + 1)); done < "$startdir/../../patches/series"
+  [ $n = "$_series" ] || { echo "expected $_series patches, applied $n"; return 1; }
+  # the name shows in GL_VERSION, in driverInfo and in the name of libgallium: any program can tell which driver it uses
+  echo "$_mesa-ivb$_series" > VERSION
+}
+
+_common=(-Dbuildtype=release -Db_ndebug=true -Dgallium-drivers=crocus,softpipe -Dvulkan-drivers=intel_hasvk -Dplatforms=x11,wayland -Dglx=dri
+  -Degl=enabled -Dgbm=enabled -Dgles1=enabled -Dgles2=enabled -Dglvnd=enabled -Dllvm=disabled -Dspirv-tools=disabled -Ddisplay-info=disabled
+  -Dlmsensors=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dexpat=enabled -Dzstd=enabled -Dmesa-clc=system -Dprecomp-compiler=system
+  -Dgallium-va=disabled -Dgallium-rusticl=false -Dvulkan-layers= -Dvideo-codecs= -Dtools= -Dbuild-tests=false
+  --prefix=/usr --sysconfdir=/etc --datadir=/usr/share --wrap-mode=nofallback)
+
+build() {
+  local source_="$srcdir/mesa-$_mesa" f="-O2 -march=ivybridge -mtune=ivybridge -include $srcdir/older-glibc.h"
+  # 1. the two tools that compile the internal shaders; IVB_TOOLS points to finished ones and skips this part
+  if [ -z "${IVB_TOOLS:-}" ]; then
+    meson setup tools "$source_" --buildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= -Dopengl=false -Dgles1=disabled \
+      -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dglvnd=disabled -Dllvm=enabled -Dshared-llvm=enabled -Dmesa-clc=enabled \
+      -Dinstall-mesa-clc=true -Dvideo-codecs= -Dtools= -Dvalgrind=disabled -Dlibunwind=disabled
+    ninja -C tools src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2
+    mkdir -p bin; cp tools/src/compiler/clc/mesa_clc tools/src/compiler/spirv/vtn_bindgen2 bin/; IVB_TOOLS="$srcdir/bin"
+  fi
+  export PATH="$IVB_TOOLS:$PATH"
+  unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+  # $ORIGIN: each library finds its sisters in its own folder. libgallium changes its name in every version, and Flatpak keeps, for each application, an
+  # index of libraries that it does not rebuild when only the driver changes: without this, every Flatpak program would lose graphics in the next version
+  local l='-Wl,-O1,--sort-common,--as-needed,-z,relro,-z,now,-rpath,$ORIGIN:$ORIGIN/..'
+  # for the same reason libgbm looks for its module next to itself first: inside Flatpak the folder has another name
+  local g64='$ORIGIN/gbm:/usr/lib/mesa-ivybridge/gbm' g32='$ORIGIN/gbm:/usr/lib32/mesa-ivybridge/gbm'
+  if [ -e b64/build.ninja ]; then meson configure b64 -Dc_link_args="$l" -Dcpp_link_args="$l" -Dgbm-backends-path="$g64"
+  else meson setup b64 "$source_" "${_common[@]}" --libdir=lib/mesa-ivybridge -Dgbm-backends-path="$g64" -Dc_args="$f" -Dcpp_args="$f" -Dc_link_args="$l" -Dcpp_link_args="$l"; fi
+  # shellcheck disable=SC2086
+  ninja ${NINJAFLAGS:-} -C b64
+  # xlib-lease (VK_EXT_acquire_xlib_display, for virtual reality headsets) is in the 64-bit build only: it would need lib32-libxrandr just to compile
+  if [ -e b32/build.ninja ]; then meson configure b32 -Dc_link_args="$l" -Dcpp_link_args="$l" -Dgbm-backends-path="$g32"; else meson setup b32 "$source_" "${_common[@]}" -Dgbm-backends-path="$g32" -Dxlib-lease=disabled --cross-file "$srcdir/lib32.ini" --libdir=lib32/mesa-ivybridge \
+    -Dc_args="$f -mfpmath=sse" -Dcpp_args="$f -mfpmath=sse" -Dc_link_args="$l" -Dcpp_link_args="$l"; fi
+  # shellcheck disable=SC2086
+  ninja ${NINJAFLAGS:-} -C b32
+  gcc -O2 -o versions "$srcdir/versions.c" -I"$source_/include" -lEGL -lOpenGL -l:libvulkan.so.1
+  gcc -O2 -shared -fPIC -o libopencl-ivb.so "$srcdir/opencl-ivb.c"
+  local m; for m in 64 32; do gcc -m$m -O2 -o driver-check$m "$srcdir/driver-check.c" -I"$source_/include" -lEGL -lOpenGL -lgbm -l:libvulkan.so.1; done
+}
+
+_strip_development() { # removes what only serves to compile programs, and what the official mesa already puts in /usr/share (the .json files find the library by name)
+  rm -rf "${1:?}/usr/include" "${1:?}/usr/share" "$1$2/pkgconfig" "$1$2/libgbm.so" "$1$2/libEGL_mesa.so" "$1$2/libGLX_mesa.so" "$1$2/dri"
+}
+
+check() {
+  local d
+  for d in b64 b32; do rm -rf "check-$d"; DESTDIR="$srcdir/check-$d" meson install -C $d --no-rebuild > /dev/null; done
+  sh check-libraries.sh "check-b64/usr/lib/mesa-ivybridge" "check-b32/usr/lib32/mesa-ivybridge"
+}
+
+package_mesa-ivybridge() {
+  depends=(expat glibc libdrm libelf 'libexpat.so=1-64' 'libgcc_s.so=1-64' libglvnd 'libstdc++.so=6-64' 'libudev.so=1-64' 'libwayland-client.so=0-64' libx11 libxcb
+    libxext libxshmfence libxxf86vm 'libz.so=1-64' 'libzstd.so=1-64' mesa vulkan-intel vulkan-icd-loader xcb-util-keysyms)
+  optdepends=('lib32-mesa-ivybridge: 32-bit programs (Steam)' 'flatpak: Flatpak programs use the same driver'
+    'opencl-mesa: OpenCL 3.0 on the graphics chip (with ocl-icd)')
+  backup=(etc/mesa-ivybridge.conf)
+  install=mesa-ivybridge.install
+  DESTDIR="$pkgdir" meson install -C b64 --no-rebuild
+  _strip_development "$pkgdir" /usr/lib/mesa-ivybridge
+  local d="$pkgdir/usr/lib/mesa-ivybridge" f="$pkgdir/usr/lib/mesa-ivybridge/flatpak" g=/usr/lib/x86_64-linux-gnu/GL/host a
+  # the same libraries, as hard links (no extra disk space), arranged the way Flatpak expects from the host's driver
+  mkdir -p "$f/lib/gbm" "$f/vulkan/icd.d" "$f/glvnd/egl_vendor.d"
+  for a in "$d"/*.so*; do if [ -L "$a" ]; then cp -P "$a" "$f/lib/"; else ln "$a" "$f/lib/"; fi; done
+  ln "$d/gbm/dri_gbm.so" "$f/lib/gbm/"
+  printf '{\n    "ICD": { "api_version": "1.3.363", "library_arch": "64", "library_path": "%s/lib/libvulkan_intel_hasvk.so" },\n    "file_format_version": "1.0.1"\n}\n' \
+    "$g" > "$f/vulkan/icd.d/intel_hasvk_icd.x86_64.json"
+  printf '{\n    "file_format_version": "1.0.0",\n    "ICD": { "library_path": "libEGL_mesa.so.0" }\n}\n' > "$f/glvnd/egl_vendor.d/50_mesa.json"
+  install -Dm755 driver-check64 "$d/bin/driver-check"
+  install -Dm755 versions "$d/bin/versions"
+  install -Dm755 libopencl-ivb.so -t "$d"; echo /usr/lib/mesa-ivybridge/libopencl-ivb.so | install -Dm644 /dev/stdin "$pkgdir/etc/OpenCL/vendors/00-ivb.icd"
+  install -Dm755 ivb-driver ivb-gpu -t "$pkgdir/usr/bin"
+  install -Dm644 ivb-driver.service "$pkgdir/usr/lib/systemd/system/ivb-driver.service"
+  mkdir -p "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"; ln -s ../ivb-driver.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
+  printf '# driver mode: patched or original. Change it with: sudo ivb-driver patched|original\nmode=patched\n' | install -Dm644 /dev/stdin "$pkgdir/etc/mesa-ivybridge.conf"
+  install -Dm644 "mesa-$_mesa/docs/license.rst" "$pkgdir/usr/share/licenses/$pkgname/license.rst"
+}
+
+package_lib32-mesa-ivybridge() {
+  pkgdesc+=" (32-bit)"
+  depends=("mesa-ivybridge=$pkgver" 'libexpat.so=1-32' lib32-gcc-libs lib32-glibc lib32-libdrm lib32-libelf lib32-libglvnd lib32-libx11 lib32-libxcb lib32-libxext
+    lib32-libxshmfence lib32-libxxf86vm lib32-mesa lib32-systemd lib32-vulkan-icd-loader lib32-vulkan-intel 'libwayland-client.so=0-32' lib32-xcb-util-keysyms
+    'libz.so=1-32' 'libzstd.so=1-32')
+  install=lib32-mesa-ivybridge.install
+  DESTDIR="$pkgdir" meson install -C b32 --no-rebuild
+  _strip_development "$pkgdir" /usr/lib32/mesa-ivybridge
+  install -Dm755 driver-check32 "$pkgdir/usr/lib32/mesa-ivybridge/bin/driver-check"
+  install -Dm644 "mesa-$_mesa/docs/license.rst" "$pkgdir/usr/share/licenses/$pkgname/license.rst"
+}

@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 LEIQUIze
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Ivy Bridge graphics driver: applies the choice and tests it before the login screen
+Documentation=file:/usr/bin/ivb-driver
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Before=greetd.service gdm.service sddm.service lightdm.service display-manager.service graphical.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/usr/bin/ivb-driver
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/ivb-driver boot
+ExecStopPost=/usr/bin/ivb-driver rescue
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
