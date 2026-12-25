@@ -41,7 +41,7 @@ If the Mesa you have does what you need, stay with it.
 
 ## Install on Arch Linux
 
-**This package has not been through a real boot yet.** The drivers in it have: the libraries that GitHub built are, byte for byte, those in use on our HD 4000 since 24 December
+**This package has not been through a real boot yet.** The drivers in it have: when GitHub built it on 25 December, the libraries were, byte for byte, those in use on our HD 4000 since the day before
 ([how we know](docs/TESTING.md#the-files-that-github-builds)). What is new is what surrounds them: the switch, and the test at boot. Know [how to go back](#going-back) before you start.
 
 Download `mesa-ivybridge-…-x86_64.pkg.tar.zst` and `SHA256SUMS` from the [latest release](https://github.com/LEIQUIze/mesa-ivybridge/releases), then:

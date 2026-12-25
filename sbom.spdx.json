@@ -31,7 +31,7 @@
       "downloadLocation": "https://archive.mesa3d.org/mesa-26.3.2.tar.xz",
       "filesAnalyzed": false,
       "checksums": [{ "algorithm": "SHA256", "checksumValue": "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d" }],
-      "licenseDeclared": "MIT AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND SGI-B-2.0",
+      "licenseDeclared": "MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND SGI-B-2.0",
       "licenseConcluded": "NOASSERTION",
       "copyrightText": "NOASSERTION"
     }

@@ -15,7 +15,7 @@ pkgrel=3
 pkgdesc="Mesa for Intel Ivy Bridge: OpenGL 4.6, OpenGL ES 3.2 and Vulkan 1.3 (not certified), next to the official Mesa"
 arch=(x86_64)
 url="https://github.com/LEIQUIze/mesa-ivybridge"
-license=("MIT AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND SGI-B-2.0 AND GPL-3.0-or-later")
+license=("MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND SGI-B-2.0 AND GPL-3.0-or-later")
 # clang, libclc and the SPIR-V translator only compile the internal shaders (the mesa_clc tool); the finished driver does not use LLVM
 # mesa and the Vulkan loader are here for driver-check, which is compiled against the system's libgbm and libvulkan
 makedepends=(clang expat glslang libclc libdrm libelf libglvnd libx11 libxcb libxext libxrandr libxshmfence libxxf86vm llvm mesa meson python-mako python-packaging
@@ -30,7 +30,7 @@ sha256sums=(
   4978146eede0a1388bb1bef4773b8cb680e4afa06c0c2d4116ac8b990d5e1359
   dee262ae0a959c10069ea77a475de61b98c494dcd2738c93b2221881afa21832
   4f40bb28d18a18c69097176cfdeef6656e4dabee1531c08367ca67fb51bd4d15
-  205b4cb2203555ec43df9a2170bf854b776d146fd1f287d9e053e1f3906ebd7d
+  1a97c698dc211c81bf2f2a879b16833d016659c4afe20aa7c0ff12bf7463d6b6
   df3601452b0fc415835938597fd1d81a04df60f40aa9fdd0c040a6740fc77285
   3033405936689d0f75f14e45349b08fbc6f3153b7978867d00f182cc8258d9da
   898493facc49f9a0c85f40c8489bd0f7bc92e02006b9b2c209c0f069d8a1fc44
@@ -97,12 +97,14 @@ check() {
   sh check-libraries.sh "check-b64/usr/lib/mesa-ivybridge" "check-b32/usr/lib32/mesa-ivybridge"
 }
 
-# the texts of the licences, and the notices of the files of Mesa that were really compiled (ninja knows which): they have to go with every copy
+# the texts of the licences, and the notices of every file that took part in the build, generated ones and generators included (ninja knows which): they have to
+# go with every copy
 _licences() {
-  local l="$pkgdir/usr/share/licenses/$pkgname"
-  install -Dm644 "mesa-$_mesa/docs/license.rst" "mesa-$_mesa"/licenses/{MIT,BSL-1.0,SGI-B-2.0,Apache-2.0} "$startdir"/../../LICENSES/GPL-3.0-or-later.txt "$startdir"/../../COPYRIGHT.md -t "$l"
-  ninja -C "$1" -t deps | grep -oE "[^ ]*mesa-$_mesa/[^ ]+" | sort -u | (cd "$1" && sh "$srcdir/collect-notices.sh") > "$l/NOTICES"
-  [ "$(grep -c '^Copyright' "$l/NOTICES")" -gt 100 ] || { echo "the notices of Mesa were not collected"; return 1; }
+  local l="$pkgdir/usr/share/licenses/$pkgname" m="mesa-$_mesa"
+  install -Dm644 "$m/docs/license.rst" "$m"/licenses/{MIT,BSL-1.0,SGI-B-2.0,Apache-2.0,GPL-2.0-only,exceptions/Linux-Syscall-Note} \
+    "$startdir"/../../LICENSES/GPL-3.0-or-later.txt "$startdir"/../../COPYRIGHT.md -t "$l"
+  { ninja -C "$1" -t deps | sed -n 's/^    //p'; ninja -C "$1" -t inputs; } | grep -E "^[^/]|/$m/" | grep -E '\.(c|h|cc|cpp|hpp|S|cl|glsl|xml|py|y|yy|l|inc|in)$' |
+    sort -u | (cd "$1" && sh "$srcdir/collect-notices.sh" "$l/NOTICES")
 }
 
 package_mesa-ivybridge() {

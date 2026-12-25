@@ -26,8 +26,8 @@ revisado por ele.
 
 ## Instalar no Arch Linux
 
-**Este pacote ainda não passou por uma inicialização real.** Os drivers dentro dele, sim: as bibliotecas que o GitHub construiu são, byte a byte, as que usamos em um HD 4000 desde
-24 de dezembro. O que é novo é o que está em volta: a troca de driver e o teste ao ligar. Leia antes como voltar atrás.
+**Este pacote ainda não passou por uma inicialização real.** Os drivers dentro dele, sim: quando o GitHub o construiu, em 25 de dezembro, as bibliotecas saíram, byte a byte, iguais às que usamos em um
+HD 4000 desde o dia anterior. O que é novo é o que está em volta: a troca de driver e o teste ao ligar. Leia antes como voltar atrás.
 
 Baixe `mesa-ivybridge-…-x86_64.pkg.tar.zst` e o `SHA256SUMS` da [versão mais recente](https://github.com/LEIQUIze/mesa-ivybridge/releases):
 

@@ -15,6 +15,8 @@ is "the official Mesa was whole to begin with" "$(grep -c ' total files, 0 alter
 
 pacman -U --noconfirm "$@" > /tmp/install.log 2>&1; is "both packages install" $? 0; is "without errors" "$(grep -iE '^error|command not found|No such file' /tmp/install.log)" ""
 for p in mesa-ivybridge lib32-mesa-ivybridge; do is "$p carries the licences and the notices" "$(cd /usr/share/licenses/$p && grep -l 'Permission is hereby granted' MIT > /dev/null && grep -q 'GNU GENERAL PUBLIC LICENSE' GPL-3.0-or-later.txt && grep -q 'Intel Corporation' NOTICES && echo yes)" yes; done
+# a second notice in the middle of a file, and those of generated code (the Wayland protocols), were once left out
+for w in 'Christian Rau' 'Thorsten.Ohl' 'Xaver Hugl' 'Chromium Authors' 'Bison'; do is "the notices name $w" "$(grep -lF "$w" /usr/share/licenses/{,lib32-}mesa-ivybridge/NOTICES | wc -l)" 2; done
 is "both are there, unaltered" "$(pacman -Qkk mesa-ivybridge lib32-mesa-ivybridge 2>&1 | grep -v ' total files, 0 altered files$')" ""
 is "no file of the official Mesa changed" "$(official)" "$before"
 is "on a computer without Ivy Bridge the system keeps the official driver" "$(who) $(who32)" "$mine $mine32"
