@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LEIQUIze
 # SPDX-License-Identifier: GPL-3.0-or-later
 # 32-bit programs follow the same choice
-post_install() { ivb-driver apply; }
-post_upgrade() { ivb-driver apply; }
+post_install() { ivb-driver apply || true; }  # it has already said why
+post_upgrade() { ivb-driver apply || true; }
 post_remove() { command -v ivb-driver > /dev/null && ivb-driver apply; true; }

@@ -8,7 +8,7 @@ The patches in `patches/` change files of [Mesa](https://www.mesa3d.org/) 26.3.2
 - Copyright 2007 and 2008 VMware, Inc.
 
 and Mesa's history names many more people. The text of the licence is in [LICENSES/MIT.txt](LICENSES/MIT.txt). The package you build contains the compiled Mesa, parts of which are under other licences (BSD-3-Clause, SGI-B-2.0 and
-others); it installs [Mesa's own licence page](https://docs.mesa3d.org/license.html) in `/usr/share/licenses`.
+others); it installs their texts, and the notices of every file that was compiled, in `/usr/share/licenses`.
 
 Mesa's source is not in this repository: the build downloads it from `archive.mesa3d.org` and checks its SHA-256.
 

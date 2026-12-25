@@ -23,13 +23,14 @@ makedepends=(clang expat glslang libclc libdrm libelf libglvnd libx11 libxcb lib
   lib32-expat lib32-gcc-libs lib32-libdrm lib32-libelf lib32-libglvnd lib32-libx11 lib32-libxcb lib32-libxext lib32-libxshmfence
   lib32-libxxf86vm lib32-mesa lib32-systemd lib32-vulkan-icd-loader lib32-wayland lib32-xcb-util-keysyms lib32-zlib lib32-zstd)
 options=(!lto !debug strip)
-source=("https://archive.mesa3d.org/mesa-$_mesa.tar.xz" older-glibc.h lib32.ini check-libraries.sh driver-check.c versions.c opencl-ivb.c ivb-driver ivb-gpu ivb-driver.service
+source=("https://archive.mesa3d.org/mesa-$_mesa.tar.xz" older-glibc.h lib32.ini check-libraries.sh collect-notices.sh driver-check.c versions.c opencl-ivb.c ivb-driver ivb-gpu ivb-driver.service
   mesa-ivybridge.install lib32-mesa-ivybridge.install)
 sha256sums=(
   a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d
   4978146eede0a1388bb1bef4773b8cb680e4afa06c0c2d4116ac8b990d5e1359
   dee262ae0a959c10069ea77a475de61b98c494dcd2738c93b2221881afa21832
   4f40bb28d18a18c69097176cfdeef6656e4dabee1531c08367ca67fb51bd4d15
+  205b4cb2203555ec43df9a2170bf854b776d146fd1f287d9e053e1f3906ebd7d
   df3601452b0fc415835938597fd1d81a04df60f40aa9fdd0c040a6740fc77285
   3033405936689d0f75f14e45349b08fbc6f3153b7978867d00f182cc8258d9da
   898493facc49f9a0c85f40c8489bd0f7bc92e02006b9b2c209c0f069d8a1fc44
@@ -37,7 +38,7 @@ sha256sums=(
   5a188c9eb4843b192a60594003550ca54f803f3e53875c3abc23fbcf703a4624
   102a5b442afc861c2816004ba535574fa96cc3dafb252483d649a6bddbfa2a92
   9b4980a6b7222fec573910bed58ec2d44418e9a81599fff23743a685102936ff
-  d366d3ff9b1b8b285eca003d7f1c20ba4d86ba5f22c6fac663d525b788b60f52)
+  765bbca2849751456a67aad0282cd8475d094999c6d3e9a7a79e61f1953d6fb8)
 
 prepare() {
   cd "mesa-$_mesa"
@@ -96,6 +97,14 @@ check() {
   sh check-libraries.sh "check-b64/usr/lib/mesa-ivybridge" "check-b32/usr/lib32/mesa-ivybridge"
 }
 
+# the texts of the licences, and the notices of the files of Mesa that were really compiled (ninja knows which): they have to go with every copy
+_licences() {
+  local l="$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "mesa-$_mesa/docs/license.rst" "mesa-$_mesa"/licenses/{MIT,BSL-1.0,SGI-B-2.0,Apache-2.0} "$startdir"/../../LICENSES/GPL-3.0-or-later.txt "$startdir"/../../COPYRIGHT.md -t "$l"
+  ninja -C "$1" -t deps | grep -oE "[^ ]*mesa-$_mesa/[^ ]+" | sort -u | (cd "$1" && sh "$srcdir/collect-notices.sh") > "$l/NOTICES"
+  [ "$(grep -c '^Copyright' "$l/NOTICES")" -gt 100 ] || { echo "the notices of Mesa were not collected"; return 1; }
+}
+
 package_mesa-ivybridge() {
   depends=(expat glibc libdrm libelf 'libexpat.so=1-64' 'libgcc_s.so=1-64' libglvnd 'libstdc++.so=6-64' 'libudev.so=1-64' 'libwayland-client.so=0-64' libx11 libxcb
     libxext libxshmfence libxxf86vm 'libz.so=1-64' 'libzstd.so=1-64' mesa vulkan-intel vulkan-icd-loader xcb-util-keysyms)
@@ -120,7 +129,7 @@ package_mesa-ivybridge() {
   install -Dm644 ivb-driver.service "$pkgdir/usr/lib/systemd/system/ivb-driver.service"
   mkdir -p "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"; ln -s ../ivb-driver.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
   printf '# driver mode: patched or original. Change it with: sudo ivb-driver patched|original\nmode=patched\n' | install -Dm644 /dev/stdin "$pkgdir/etc/mesa-ivybridge.conf"
-  install -Dm644 "mesa-$_mesa/docs/license.rst" "$pkgdir/usr/share/licenses/$pkgname/license.rst"
+  _licences b64
 }
 
 package_lib32-mesa-ivybridge() {
@@ -132,5 +141,5 @@ package_lib32-mesa-ivybridge() {
   DESTDIR="$pkgdir" meson install -C b32 --no-rebuild
   _strip_development "$pkgdir" /usr/lib32/mesa-ivybridge
   install -Dm755 driver-check32 "$pkgdir/usr/lib32/mesa-ivybridge/bin/driver-check"
-  install -Dm644 "mesa-$_mesa/docs/license.rst" "$pkgdir/usr/share/licenses/$pkgname/license.rst"
+  _licences b32
 }
