@@ -11,10 +11,10 @@ who() { ldconfig -p | awk '$1 == "libEGL_mesa.so.0" && /x86-64/ {print $NF; exit
 who32() { ldconfig -p | awk '$1 == "libEGL_mesa.so.0" && !/x86-64/ {print $NF; exit}'; }
 official() { pacman -Qkk mesa lib32-mesa vulkan-intel lib32-vulkan-intel 2>&1; }
 pacman -S --noconfirm --needed mesa lib32-mesa vulkan-intel lib32-vulkan-intel > /dev/null 2>&1; before=$(official); mine=$(who); mine32=$(who32)
-is "the official Mesa was whole to begin with" "$(grep -c ', 0 altered files' <<< "$before")" 4
+is "the official Mesa was whole to begin with" "$(grep -c ' total files, 0 altered files$' <<< "$before") $(grep -v ' total files, 0 altered files$' <<< "$before")" "4 "
 
 pacman -U --noconfirm "$@" > /tmp/install.log 2>&1; is "both packages install" $? 0; is "without errors" "$(grep -iE '^error|conflict|command not found|No such file' /tmp/install.log)" ""
-is "both are there, unaltered" "$(pacman -Qkk mesa-ivybridge lib32-mesa-ivybridge 2>&1 | grep -c ', 0 altered files')" 2
+is "both are there, unaltered" "$(pacman -Qkk mesa-ivybridge lib32-mesa-ivybridge 2>&1 | grep -v ' total files, 0 altered files$')" ""
 is "no file of the official Mesa changed" "$(official)" "$before"
 is "on a computer without Ivy Bridge the system keeps the official driver" "$(who) $(who32)" "$mine $mine32"
 is "the switch refuses, and says why" "$(ivb-driver patched 2>&1 | grep -c 'no Ivy Bridge graphics here\|another graphics chip')" 1

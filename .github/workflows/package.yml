@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Prepare the system
         run: |
+          # this image leaves documentation out of every package; the computers of users do not
+          grep -rl '^NoExtract' /etc/pacman* | xargs -r sed -i '/^NoExtract/d'
           printf '[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
           pacman -Syu --noconfirm --needed git > /dev/null
           useradd -m -d /build builder
