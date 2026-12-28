@@ -12,6 +12,7 @@ The changes in `patches/`, the tools, the tests and the documentation: Copyright
 - **Claude**, an AI model made by Anthropic and used through Claude Code, wrote most of the patches, the tools, the tests and the
   documentation under that direction. Every patch says so (`Generated-by: LLM`), and so do the commits of this
   repository. An AI is generally not treated as an author in law, and it claims no rights here.
+- OpenAI Codex assisted with the bilingual READMEs and troubleshooting documentation.
 - Other contributors are listed in [AUTHORS.md](AUTHORS.md) and keep the copyright of what they write.
 
 ## What that means for rights
